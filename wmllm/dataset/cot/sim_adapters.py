@@ -422,7 +422,15 @@ SIM_ENV_ADAPTERS = MappingProxyType(
             ),
             reference_point=(
                 "Each pose is measured at the pinch site between the fingers, "
-                "13.8 cm along local +z from the gripper base."
+                "13.8 cm along local +z from the gripper base. Home positions are near "
+                "(-29, -35, 23) cm on the left and (31, -30, 23) cm on the right. "
+                "Both grippers point forward and slightly up at pitch 1.46 rad. "
+                "To reach items at z = 2–6 cm, tilt the wrist down by adding about "
+                "+0.4 to +0.6 rad to home pitch. Keeping the home tilt can hit joint limits. "
+                "Past π/2, Euler readings wrap to roughly (roll, pitch, yaw) = "
+                "(±3.14, 1.1, ∓1.7) rad. The shallow basket is near (x, y) = (0, -6.5) cm. "
+                "Release at z = 15–18 cm. When asked to return both arms home, move each "
+                "used arm back near its starting pose after release and keep the grippers open."
             ),
         ),
         "robotwin": SimEnvAdapter(

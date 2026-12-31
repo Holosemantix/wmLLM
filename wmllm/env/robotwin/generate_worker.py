@@ -1,5 +1,6 @@
 """RoboTwin collection with native SAPIEN measurements, planning and goal checks."""
 
+import json
 from dataclasses import replace
 
 from wmllm.api.types import TaskSpec
@@ -23,6 +24,31 @@ _EMBODIMENTS = {
 
 
 class CalibratedBackend(RoboTwinWorkerBackend):
+    def instruction_for(self, scenario):
+        path = self.robotwin_root / "description/task_instruction" / f"{scenario}.json"
+        try:
+            desc = json.loads(path.read_bytes()).get("full_description")
+        except FileNotFoundError:
+            desc = None
+        clean = (desc or "").replace("<", "").replace(">", "").strip()
+        return clean or scenario.replace("_", " ")
+
+    def reset_stable_scene(self, task):
+        from envs.utils.create_actor import UnStableError
+
+        pairs, seeds = robotwin_holdout()
+        # Bank seeds below one million have disjoint retry sequences.
+        for k in range(64):
+            candidate = task.seed + k * 1_000_000
+            if candidate in seeds or (task.task_id, candidate) in pairs:
+                continue
+            try:
+                self._reset_scene(replace(task, seed=candidate))
+                return
+            except UnStableError:
+                continue
+        raise RuntimeError(f"No stable RoboTwin layout for {task.task_id} seed {task.seed} in 64 candidates")
+
     def _load_task_args(self, task_name, task_config):
         import yaml
 
@@ -67,8 +93,9 @@ class GenerateWorker(AutonomousWorker):
         if self.worker is None:
             self.worker = CalibratedBackend()
         self.worker.model = self.model
-        self.instruction = scenario.replace("_", " ")
-        self.obs = self.worker.reset(
+        self.instruction = self.worker.instruction_for(scenario)
+        # rpc_start renders once in _observe via _frames. Layouts need only physics.
+        self.worker.reset_stable_scene(
             TaskSpec(
                 task_id=scenario,
                 instruction=self.instruction,

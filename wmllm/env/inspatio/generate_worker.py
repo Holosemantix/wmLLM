@@ -35,7 +35,7 @@ class GenerateWorker(AutonomousWorker):
         if self.worker is None:
             from .worker import PiperWorker
 
-            worker = PiperWorker()
+            worker = PiperWorker(bounded_ik=True)
             worker._load(*self.ref)
             self.worker = worker
         # The signed manifest specifies the geometry and physical perturbations.

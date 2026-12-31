@@ -210,6 +210,8 @@ def test_sim_camera_axes_and_pose_origins_in_both_prompts():
     assert "90 cm in the kitchen" in panda.frame
     assert "+y up and slightly right" in piper.cameras["front"]
     assert "pinch site between the fingers" in piper.reference_point
+    assert "+0.4 to +0.6 rad" in piper.reference_point
+    assert "keep the grippers open" in piper.reference_point
     assert "+y up and away, +z up and toward" in aloha.cameras["head_camera"]
     assert "12 cm ahead" in aloha.reference_point
     for side, axis in (("left", "0.043"), ("right", "0.050")):
@@ -221,6 +223,58 @@ def test_sim_camera_axes_and_pose_origins_in_both_prompts():
             system = adapter.protocol("actions", 16).render_system(think_mode=think_mode)
             for text in (adapter.frame, adapter.reference_point, *adapter.cameras.values()):
                 assert text and text in system
+
+
+def test_robotwin_layout_retries_close_and_skip_holdouts(tmp_path, monkeypatch):
+    import sys
+
+    from wmllm.env.robotwin import generate_worker as rt
+
+    class UnStableError(Exception):
+        pass
+
+    events = []
+
+    class Bottle:
+        def setup_demo(self, *, now_ep_num, seed, is_test):
+            assert now_ep_num == 0 and is_test
+            events.append(seed)
+            if seed == 1001:
+                raise UnStableError()
+
+        def close_env(self, *, clear_cache):
+            events.append(("close", clear_cache))
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setitem(sys.modules, "envs.utils.create_actor", SimpleNamespace(UnStableError=UnStableError))
+    monkeypatch.setitem(sys.modules, "envs.adjust_bottle", SimpleNamespace(adjust_bottle=Bottle))
+    blocked = ({("adjust_bottle", 2_001_001)}, {1_001_001})
+    monkeypatch.setattr(rt, "robotwin_holdout", lambda: blocked)
+    worker = rt.GenerateWorker()
+    worker.model = "aloha-agilex"
+    backend = worker.worker = rt.CalibratedBackend(tmp_path)
+    backend._load_task_args = lambda *args: ({}, 400)
+    backend.rpc_physical_state = lambda: {"arms": {}, "objects": []}
+    backend._extract_observation = lambda: pytest.fail("Preflight rendered a frame")
+    path = tmp_path / "description/task_instruction/adjust_bottle.json"
+    assert backend.instruction_for("adjust_bottle") == "adjust bottle"
+    path.parent.mkdir(parents=True)
+    path.write_text('{"full_description": " Pick up the <bottle>. "}')
+    worker._layout("adjust_bottle", 1001)
+    assert events == [1001, ("close", False), 3_001_001]
+    assert backend._task_spec.seed == 3_001_001
+    assert backend._task_spec.instruction == worker.instruction == "Pick up the bottle."
+
+    def unstable(task):
+        events.append(task.seed)
+        raise UnStableError()
+
+    events.clear()
+    backend._reset_scene = unstable
+    with pytest.raises(RuntimeError, match="64 candidates"):
+        worker._layout("adjust_bottle", 1002)
+    assert events == [1002 + k * 1_000_000 for k in range(64)]
 
 
 def test_trossen_frame_and_camera_directions_in_both_prompts():

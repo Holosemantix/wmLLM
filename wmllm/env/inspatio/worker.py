@@ -59,10 +59,11 @@ class Unreachable(ValueError):
 class PiperWorker:
     name = NAME
 
-    def __init__(self, *, on_tick=None, placement=None, high_rate=False):
+    def __init__(self, *, on_tick=None, placement=None, high_rate=False, bounded_ik=False):
         self._snapshots = {}
         self._snap_seq = 0
         self.high_rate = high_rate
+        self.bounded_ik = bounded_ik
         self.placement = placement
         self.on_tick = on_tick
         self.env = self.scene_ref = self.obs = self.result = self.skills = None
@@ -262,7 +263,7 @@ class PiperWorker:
             return np.linalg.norm(error[:3]) <= 1 and np.linalg.norm(error[3:]) <= 1
 
         result = kin.solve_ik(xyz, rot, q_init=previous, **options)
-        if not self.high_rate:
+        if not (self.high_rate or self.bounded_ik):
             if not result.success:
                 raise Unreachable(side, index)
             return result.q

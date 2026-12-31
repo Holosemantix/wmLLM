@@ -319,9 +319,14 @@ class RoboTwinWorkerBackend:
         return obs
 
     def reset(self, task: TaskSpec) -> Observation:
+        self._reset_scene(task)
+        return self._extract_observation()
+
+    def _reset_scene(self, task: TaskSpec) -> None:
         os.chdir(self.robotwin_root)
         self._episode_count += 1
         self._safe_close_task(clear_cache=(self._episode_count % 5 == 0))
+        self._last_obs = None
 
         task_name = str(task.init_kwargs.get("task_name") or task.task_id)
         task_config = str(task.init_kwargs.get("task_config", "demo_clean"))
@@ -333,12 +338,17 @@ class RoboTwinWorkerBackend:
         task_env = env_cls()
         task_env.step_lim = step_lim
 
-        task_env.setup_demo(
-            now_ep_num=int(task.layout_index),
-            seed=int(task.seed),
-            is_test=True,
-            **args,
-        )
+        try:
+            task_env.setup_demo(
+                now_ep_num=int(task.layout_index),
+                seed=int(task.seed),
+                is_test=True,
+                **args,
+            )
+        except Exception:
+            # A failed setup can already own a SAPIEN scene.
+            task_env.close_env(clear_cache=False)
+            raise
         instruction = task.instruction.strip() or task_name.replace("_", " ")
         if hasattr(task_env, "set_instruction"):
             task_env.set_instruction(instruction=instruction)
@@ -353,7 +363,6 @@ class RoboTwinWorkerBackend:
         self._task_spec = task
         self._snapshots.clear()
         self._eval_success = not self._interactive and bool(task_env.check_success())
-        return self._extract_observation()
 
     def rpc_raw_observation(self):
         """Fresh sensor pixels and joint readings. Never use rendered console overlays."""
