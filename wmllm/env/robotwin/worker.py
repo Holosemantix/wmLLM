@@ -12,7 +12,9 @@ import io
 import os
 import random
 import sys
+from contextlib import suppress
 from copy import deepcopy
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +39,18 @@ from wmllm.env.rpc.server import StdioJsonRpcServer, isolate_stdout_for_rpc
 
 _GRIPPER_SCALE_MM = 44.0
 _CAMERA_ORDER = ("head_camera", "left_camera", "right_camera")
+
+
+@lru_cache(maxsize=16)
+def _parse_config(text: str):
+    import yaml
+
+    return yaml.safe_load(text)
+
+
+def _read_config(path: Path):
+    # Cache parsing across seeds, but observe file changes and isolate mutable task arguments.
+    return deepcopy(_parse_config(path.read_text(encoding="utf-8")))
 
 
 def _encode_rgb_jpeg_b64(rgb_arr: Any, quality: int = 88) -> tuple[str, int, int]:
@@ -86,8 +100,13 @@ def _interactive_step(env, targets, commands, plans) -> float:
     """Preflight the whole waypoint, then return elapsed simulated seconds."""
     import numpy as np
 
-    env.take_action_cnt += 1  # A rejected attempt also spends one benchmark step.
     robot = env.robot
+    # Warmup samples paths too. Start fresh and reused local planners at the
+    # same seed, only when stepping. Robot.reset handles remote planners.
+    if env.take_action_cnt == 0 and getattr(robot, "communication_flag", None) is False:
+        for planner in (robot.left_planner, robot.right_planner):
+            planner.motion_gen.reset(reset_seed=True)
+    env.take_action_cnt += 1  # A rejected attempt also spends one benchmark step.
     controls = {}
     status = dict.fromkeys(targets, "Unplanned")
     plans.append(status)
@@ -175,6 +194,9 @@ class RoboTwinWorkerBackend:
                 sys.path.insert(0, s)
 
         self._task_env: Any = None
+        self._cached_robot: Any = None
+        self._renderer: Any = None
+        self._robot_key = None
         self._task_spec: TaskSpec | None = None
         self._episode_count = 0
         self._last_obs: Observation | None = None
@@ -185,18 +207,15 @@ class RoboTwinWorkerBackend:
         self._snap_seq = 0
 
     def _load_task_args(self, task_name: str, task_config: str) -> tuple[dict[str, Any], int]:
-        import yaml
         from envs import CONFIGS_PATH
 
         cfg_root = self.robotwin_root / "env_cfg" / "task_config"
-        with open(cfg_root / f"{task_config}.yml", "r", encoding="utf-8") as f:
-            args: dict[str, Any] = yaml.safe_load(f)
+        args = _read_config(cfg_root / f"{task_config}.yml")
 
         step_lim_map: dict[str, int] = {}
         step_lim_file = cfg_root / "_eval_step_limit.yml"
         if step_lim_file.is_file():
-            with open(step_lim_file, "r", encoding="utf-8") as f:
-                step_lim_map = yaml.safe_load(f) or {}
+            step_lim_map = _read_config(step_lim_file) or {}
 
         args["task_name"] = task_name
         args["task_config"] = task_config
@@ -212,10 +231,8 @@ class RoboTwinWorkerBackend:
         dt["endpose"] = True
         dt["qpos"] = True
 
-        with open(os.path.join(CONFIGS_PATH, "_embodiment_config.yml"), "r", encoding="utf-8") as f:
-            emb_types = yaml.safe_load(f)
-        with open(os.path.join(CONFIGS_PATH, "_camera_config.yml"), "r", encoding="utf-8") as f:
-            cam_cfg = yaml.safe_load(f)
+        emb_types = _read_config(Path(CONFIGS_PATH) / "_embodiment_config.yml")
+        cam_cfg = _read_config(Path(CONFIGS_PATH) / "_camera_config.yml")
 
         head_type = args["camera"]["head_camera_type"]
         args["head_camera_h"] = cam_cfg[head_type]["h"]
@@ -236,20 +253,44 @@ class RoboTwinWorkerBackend:
             raise ValueError(f"Unsupported embodiment spec: {emb_list}")
 
         for side in ("left", "right"):
-            with open(os.path.join(args[f"{side}_robot_file"], "config.yml"), "r", encoding="utf-8") as f:
-                args[f"{side}_embodiment_config"] = yaml.safe_load(f)
+            args[f"{side}_embodiment_config"] = _read_config(Path(args[f"{side}_robot_file"]) / "config.yml")
 
         default_step_lim = int(step_lim_map.get(task_name, 400))
         return args, default_step_lim
 
+    def _release_robot(self) -> None:
+        robot = self._cached_robot
+        self._cached_robot = self._robot_key = self._renderer = None
+        # set_planner can fail between starting the two processes.
+        for side in ("left", "right"):
+            conn = getattr(robot, side + "_conn", None)
+            if conn is not None:
+                with suppress(OSError):
+                    conn.close()
+            proc = getattr(robot, side + "_proc", None)
+            if proc is not None and proc.pid is not None:
+                if proc.is_alive():
+                    with suppress(ProcessLookupError):
+                        proc.terminate()
+                proc.join(timeout=0.5)
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join()
+
     def _safe_close_task(self, clear_cache: bool = False) -> None:
         if self._task_env is None:
             return
+        # Keep SAPIEN's shared Vulkan context alive between scenes, without retaining the scene.
+        self._renderer = getattr(self._task_env, "renderer", None)
         try:
             self._task_env.close_env(clear_cache=clear_cache)
         except Exception:  # noqa: BLE001, S110 - best-effort simulator cleanup
             pass
         self._task_env = None
+        # Robot.reset rebinds the joints but leaves the old SapienPlanningWorld alive.
+        for side in ("left", "right"):
+            if hasattr(self._cached_robot, side + "_mplib_planner"):
+                setattr(self._cached_robot, side + "_mplib_planner", None)
 
     def _extract_observation(self) -> Observation:
         assert self._task_env is not None
@@ -326,42 +367,65 @@ class RoboTwinWorkerBackend:
         os.chdir(self.robotwin_root)
         self._episode_count += 1
         self._safe_close_task(clear_cache=(self._episode_count % 5 == 0))
+        self._snapshots.clear()
         self._last_obs = None
 
         task_name = str(task.init_kwargs.get("task_name") or task.task_id)
         task_config = str(task.init_kwargs.get("task_config", "demo_clean"))
         args, default_step_lim = self._load_task_args(task_name, task_config)
         step_lim = int(task.init_kwargs.get("step_lim", default_step_lim))
+        interactive = task.init_kwargs.get("interactive") is True
+        key = (
+            getattr(self, "model", None), args.get("dual_arm_embodied"),
+            args.get("left_robot_file"), args.get("right_robot_file"), args.get("embodiment_dis"),
+        )
+        # Only interactive EEF uses CuRobo exclusively. Benchmark qpos needs fresh MPLib TOPP.
+        if not interactive or key != self._robot_key:
+            self._release_robot()
 
         envs_mod = importlib.import_module(f"envs.{task_name}")
         env_cls = getattr(envs_mod, task_name)
         task_env = env_cls()
         task_env.step_lim = step_lim
-
+        self._task_env = task_env
         try:
+            if self._cached_robot is not None:
+                task_env.robot = self._cached_robot
+                task_env.robot.left_original_pose = task_env.robot.right_original_pose = None
             task_env.setup_demo(
                 now_ep_num=int(task.layout_index),
                 seed=int(task.seed),
                 is_test=True,
                 **args,
             )
-        except Exception:
-            # A failed setup can already own a SAPIEN scene.
-            task_env.close_env(clear_cache=False)
+        except BaseException as exc:
+            self._cached_robot = getattr(task_env, "robot", None)
+            self._safe_close_task()
+            # Native stability checks run after init_joints and set_origin_endpose.
+            if interactive and self._cached_robot is not None:
+                from envs.utils.create_actor import UnStableError
+
+                if isinstance(exc, UnStableError) and all(
+                    getattr(self._cached_robot, side + "_original_pose", None) is not None
+                    for side in ("left", "right")
+                ):
+                    self._robot_key = key
+                    raise
+            self._release_robot()
             raise
+        self._cached_robot = getattr(task_env, "robot", None)
+        self._robot_key = key if interactive else None
         instruction = task.instruction.strip() or task_name.replace("_", " ")
         if hasattr(task_env, "set_instruction"):
             task_env.set_instruction(instruction=instruction)
 
         self._elapsed_s = 0.0
-        self._interactive = task.init_kwargs.get("interactive") is True
+        self._interactive = interactive
         self._takeover = self._interactive and task.init_kwargs.get("takeover") is True
         if self._interactive:
             # setup_demo resets this to the benchmark limit. Never extend it.
             task_env.step_lim = min(task_env.step_lim, step_lim)
-        self._task_env = task_env
         self._task_spec = task
-        self._snapshots.clear()
         self._eval_success = not self._interactive and bool(task_env.check_success())
 
     def rpc_raw_observation(self):
@@ -723,6 +787,8 @@ class RoboTwinWorkerBackend:
 
     def close(self) -> None:
         self._safe_close_task(clear_cache=True)
+        self._snapshots.clear()
+        self._release_robot()
 
 
 def main() -> None:

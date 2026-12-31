@@ -90,15 +90,28 @@ def _preflight(options):
         groups.setdefault(job["scenario"], set()).add(job["seed"])
     bindings = {j["scenario"]: profile.binding(j) for j in jobs}
 
-    def inspect(name):
-        seeds = tuple(sorted(groups[name]))
-        if profile.env_id == DEFAULT_ENV:
-            return _layouts(name, seeds)
-        with closing(simulator(profile.env_id)) as env:
-            return env._call("layouts", {"scenario": name, "seeds": list(seeds), **bindings[name]})
+    def inspect(env, names):
+        result = {}
+        for name in names:
+            seeds = sorted(groups[name])
+            lookup = {}
+            for i in range(0, len(seeds), 4):
+                params = {"scenario": name, "seeds": seeds[i:i + 4], **bindings[name]}
+                lookup.update(env._call("layouts", params))
+            result[name] = lookup
+        return result
 
-    with ThreadPoolExecutor(min(options["workers"], len(groups))) as pool:
-        hashes = dict(zip(groups, pool.map(inspect, groups)))
+    count = min(options["workers"], len(groups))
+    with ExitStack() as stack, ThreadPoolExecutor(count) as pool:
+        if profile.env_id == DEFAULT_ENV:
+            seeds = (tuple(sorted(group)) for group in groups.values())
+            hashes = dict(zip(groups, pool.map(_layouts, groups, seeds)))
+        else:
+            # Each thread owns one simulator until its last scenario. Join before closing.
+            envs = [stack.enter_context(closing(simulator(profile.env_id))) for _ in range(count)]
+            names = list(groups)
+            batches = (names[i::count] for i in range(count))
+            hashes = {k: v for batch in pool.map(inspect, envs, batches) for k, v in batch.items()}
     return profile.check_layouts(jobs, hashes, history=history, unique_seeds=bool(exclude))
 
 

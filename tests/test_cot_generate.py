@@ -225,6 +225,163 @@ def test_sim_camera_axes_and_pose_origins_in_both_prompts():
                 assert text and text in system
 
 
+@pytest.mark.parametrize("workers", [1, 4, 8])
+def test_preflight_reuses_workers_and_chunks_layouts(monkeypatch, workers):
+    from wmllm.dataset.cot.problem_bank import ALOHA
+
+    envs = []
+
+    class Simulator:
+        def __init__(self, env_id):
+            assert env_id == "robotwin"
+            envs.append(self)
+            self.calls = []
+            self.closed = False
+
+        def _call(self, method, params):
+            assert method == "layouts" and not self.closed
+            assert all(params[k] == v for k, v in ALOHA.items())
+            self.calls.append((params["scenario"], params["seeds"]))
+            return {str(seed): f"{seed:064x}" for seed in params["seeds"]}
+
+        def close(self):
+            assert not self.closed
+            self.closed = True
+
+    monkeypatch.setattr(generate, "simulator", Simulator)
+    jobs = [{"scenario": str(i), "seed": 10 * i + j} for j in reversed(range(9)) for i in range(5)]
+    options = dict(env_id="robotwin", workers=workers, jobs=jobs, **ALOHA)
+    assert generate._preflight(options) == [f"{j['seed']:064x}" for j in jobs]
+    assert len(envs) == min(workers, 5) and all(env.closed and env.calls for env in envs)
+    for i in range(5):
+        calls = [seeds for env in envs for name, seeds in env.calls if name == str(i)]
+        assert list(map(len, calls)) == [4, 4, 1]
+        assert sum(calls, []) == list(range(10 * i, 10 * i + 9))
+
+
+@pytest.mark.parametrize("fail_at", ["create", "layouts"])
+def test_preflight_closes_pool_on_failure(monkeypatch, fail_at):
+    from unittest.mock import Mock
+
+    env = Mock()
+    env._call.side_effect = RuntimeError("layouts")
+    second = RuntimeError("create") if fail_at == "create" else Mock()
+    if fail_at == "layouts":
+        second._call.return_value = {"1": "a" * 64}
+    monkeypatch.setattr(generate, "simulator", Mock(side_effect=[env, second]))
+    jobs = [{"scenario": str(i), "task_id": i, "seed": 1} for i in range(2)]
+    with pytest.raises(RuntimeError, match=fail_at):
+        generate._preflight(dict(env_id="libero", workers=2, jobs=jobs))
+    env.close.assert_called_once_with()
+    if fail_at == "layouts":
+        second.close.assert_called_once_with()
+
+
+def test_robotwin_config_isolation_and_reload(tmp_path):
+    from wmllm.env.robotwin.worker import _read_config
+
+    path = tmp_path / "config.yml"
+    path.write_text("embodiment: [aloha-agilex]")
+    _read_config(path)["embodiment"].clear()
+    assert _read_config(path)["embodiment"] == ["aloha-agilex"]
+    path.write_text("embodiment: [piper]")
+    assert _read_config(path)["embodiment"] == ["piper"]
+
+
+def test_robotwin_planner_lifetime_across_tasks_and_failures(tmp_path, monkeypatch):
+    import sys
+    from unittest.mock import Mock
+
+    from wmllm.env.robotwin.generate_worker import CalibratedBackend
+    from wmllm.env.robotwin.worker import _interactive_step
+
+    class UnStableError(Exception):
+        pass
+
+    robots = []
+
+    class Task:
+        def setup_demo(self, seed, **kwargs):
+            self.take_action_cnt = 0
+            self.scene = SimpleNamespace(step=Mock(), get_timestep=lambda: 0.004)
+            if not hasattr(self, "robot"):
+                self.robot = SimpleNamespace(communication_flag=True)
+                robots.append(self.robot)
+                for side in ("left", "right"):
+                    setattr(self.robot, side + "_conn", Mock())
+                    proc = Mock(pid=100)
+                    proc.is_alive.side_effect = [True, False]
+                    setattr(self.robot, side + "_proc", proc)
+                    setattr(self.robot, side + "_mplib_planner", object())
+                if seed == 3:
+                    self.robot.right_proc.pid = None
+                    raise UnStableError()
+            else:
+                assert self.robot.left_mplib_planner is self.robot.right_mplib_planner is None
+                if seed == 5:
+                    raise UnStableError()
+            self.robot.left_original_pose = self.robot.right_original_pose = object()
+            if seed == 1:
+                raise UnStableError()
+            if seed == 4:
+                raise ValueError("bad entity")
+
+        def close_env(self, clear_cache):
+            raise RuntimeError("cleanup must not mask the original exception")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setitem(sys.modules, "envs.utils.create_actor", SimpleNamespace(UnStableError=UnStableError))
+    for name in ("adjust_bottle", "handover_block"):
+        monkeypatch.setitem(sys.modules, f"envs.{name}", SimpleNamespace(**{name: Task}))
+    backend = CalibratedBackend(tmp_path)
+    backend._load_task_args = lambda *args: ({"dual_arm_embodied": True}, 400)
+
+    def reset(seed, name="adjust_bottle"):
+        backend._reset_scene(TaskSpec(name, "test", "robotwin", seed=seed, init_kwargs={"interactive": True}))
+
+    backend.model = "aloha-agilex"
+    with pytest.raises(UnStableError):
+        reset(1)
+    reset(2, "handover_block")
+    assert len(robots) == 1 and backend._task_env.robot is robots[0]
+    robots[0].left_proc.terminate.assert_not_called()
+    backend.model = "piper"
+    with pytest.raises(UnStableError):
+        reset(3)
+    assert backend._cached_robot is backend._task_env is None
+    robots[1].right_proc.join.assert_not_called()
+    reset(2)
+    local = backend._task_env.robot
+    local.communication_flag = False
+    local.left_planner, local.right_planner = Mock(), Mock()
+    _interactive_step(backend._task_env, {}, {}, [])
+    _interactive_step(backend._task_env, {}, {}, [])
+    reset(2, "handover_block")
+    assert backend._task_env.robot is local
+    for planner in (local.left_planner, local.right_planner):
+        planner.motion_gen.reset.assert_called_once_with(reset_seed=True)
+    _interactive_step(backend._task_env, {}, {}, [])
+    assert local.left_planner.motion_gen.reset.call_count == local.right_planner.motion_gen.reset.call_count == 2
+    with pytest.raises(ValueError, match="bad entity"):
+        reset(4)
+    reset(2)
+    with pytest.raises(UnStableError):
+        reset(5)
+    assert backend._cached_robot is None
+    reset(2)
+    backend.close()
+    backend.close()
+    assert len(robots) == 5
+    for robot in robots:
+        for side in ("left", "right"):
+            getattr(robot, side + "_conn").close.assert_called_once_with()
+            proc = getattr(robot, side + "_proc")
+            if proc.pid is not None:
+                proc.terminate.assert_called_once_with()
+                proc.join.assert_called_once()
+
+
 def test_robotwin_layout_retries_close_and_skip_holdouts(tmp_path, monkeypatch):
     import sys
 
