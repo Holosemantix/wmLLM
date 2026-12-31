@@ -31,6 +31,7 @@ from wmllm.api.types import ThinkMode
 from wmllm.paths import ROOT, current_paths
 from wmllm.protocols.robot_profile import source_part_keys
 
+from .capabilities import TAG_FIELDS, validate_capability_tags
 from .core.codec import canonical_json, sha256_hex
 from .validation.forward import (
     CHECKPOINTS,
@@ -256,6 +257,8 @@ class SimEnvAdapter:
         ):
             raise ValueError("Invalid generation scene")
         keys = {"id", "scenario", "seed", "start", "request_mode", "next_mode", "max_turns"}
+        keys.update(TAG_FIELDS)
+        validate_capability_tags(job, allow_missing=True)
         if self.env_id == DEFAULT_ENV:
             if family not in CHECKPOINTS:
                 raise ValueError("Invalid generation scene")
@@ -581,6 +584,22 @@ SIM_EXPANSION_CATALOG = {
         embodiments=("AgileX Nero",),
         cameras=("head",),
         modes=("planned_online", "demonstration"),
+    ),
+    "real2sim_headless": _source(
+        "real2sim_headless",
+        "P2",
+        "MuJoCo (Real2Sim)",
+        "inspatio-py312 / swift-py311",
+        "PiPER / VX300s 2 × 6 or Nero 2 × 7",
+        "First-frame real-robot observation & measured pose -> headless digital-twin exploration",
+        "Isolate real-robot evaluation captures and matched digital-twin seeds",
+        physics_engine="MuJoCo",
+        framework="首帧真机入仿 + 无头闭环探索",
+        scene_asset="Real2Sim 首帧真机孪生",
+        source_kind="自研",
+        embodiments=("AgileX PiPER", "AgileX Nero", "Trossen VX300s"),
+        cameras=("front/head", "wrist_left", "wrist_right"),
+        modes=("planned_online",),
     ),
     "spar_cosft_sim": _source(
         "spar_cosft_sim",

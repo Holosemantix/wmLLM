@@ -24,6 +24,7 @@ from wmllm.api.types import ArmState, Observation, ParsedCommand, TaskSpec, Thin
 from wmllm.dataset.cot import generate, pipeline
 from wmllm.dataset.cot.annotate.generate import build_request, decide
 from wmllm.dataset.cot.audit.generate import distribution_summary, summarize
+from wmllm.dataset.cot.capabilities import derive_episode_tags, derive_static_tags
 from wmllm.dataset.cot.core.contracts import BudgetExceededError
 from wmllm.dataset.cot.validation.generate import (
     CATEGORIES,
@@ -822,6 +823,11 @@ def test_category_masks_corrected_only_and_failure_inclusive_cost():
     assert distribution_summary(rows)["accepted"] == 4
     rows[-1]["batch"] = {"wall_seconds": 8, "unmetered_calls": 0}
     summary = summarize(rows)
+    counts = summary["capability_tag_counts"]
+    assert counts["all_episodes"]["primary_task"]["按稳抽拉"] == 6
+    assert counts["accepted_episodes"]["primary_mechanism"]["回执纠偏"] == 1
+    assert counts["supervised_turns"]["coverage"]["回执纠偏"] == 2
+    assert counts["supervised_turns"]["coverage"]["颗粒柔性"] == 0
     assert summary["per_accepted_trajectory"]["total_tokens"] == 150
     assert summary["per_accepted_trajectory"]["weighted_credits"] == 300
     assert summary["per_accepted_trajectory"]["wall_seconds"] == 2
@@ -1477,7 +1483,7 @@ def test_cost_html_separates_counters_live_and_reused_billing():
         assert term in page
 
 
-@pytest.mark.parametrize("version", [LEGACY_V1, "generate_v2"])
+@pytest.mark.parametrize("version", ["distill_v1", LEGACY_V1, "generate_v2"])
 def test_verified_candidate_retains_original_prompt_history_and_measured_targets(version):
     from wmllm.dataset.cot.audit.generate import _candidate
 
@@ -1506,8 +1512,10 @@ def test_verified_candidate_retains_original_prompt_history_and_measured_targets
         "layout_hash": "abc",
         "eligibility": {"accepted": True},
     }
+    row.update(scenario="dual_bin_sort", start="autonomous")
     for quick, prompt in ((False, slow), (True, fast)):
         sample = _candidate(row, list("abcd"), fast=quick)
+        assert sample["capability_tags"] == ["容器置入", "并行分拣", "标准自主"]
         assert sample["messages"][:-1] == prompt
         content = sample["messages"][-1]["content"]
         if quick:
@@ -1536,6 +1544,7 @@ def test_online_registry_calibration_and_holdouts(monkeypatch):
         "robotwin": "P1",
         "simpler": "P2",
         "nero_mujoco": "P2",
+        "real2sim_headless": "P2",
         "spar_cosft_sim": "P3",
     }
     assert set(SIM_ENV_ADAPTERS) == {"trossen_bimanual", "libero", "inspatio_mujoco", "robotwin"}
@@ -1624,6 +1633,8 @@ def test_trossen_history_and_frozen_system(monkeypatch):
     monkeypatch.setattr(generate, "_layouts", layouts)
     options = {"stage": "collect", "workers": 2}
     for jobs in batches:
+        tagged = [dict(j, **derive_static_tags(j)) for j in jobs]
+        assert generate._preflight(dict(options, jobs=tagged)) == generate._preflight(dict(options, jobs=jobs))
         assert len(generate._preflight(dict(options, jobs=jobs))) == len(jobs)
         with pytest.raises(ValueError, match="seed"):
             generate._preflight(dict(options, jobs=jobs, exclude_history=True))
@@ -1678,6 +1689,8 @@ def test_batch2_distribution_and_geometry():
     assert sum(j.get("max_turns", 4) for j in jobs) == 1400
     pairs = json.loads((RECIPES / "generate_batch2_300_pairs.json").read_bytes())
     assert len(pairs) == 50
+    autonomous = [derive_static_tags(j) for j in jobs if j["start"] == "autonomous"]
+    assert len(autonomous) == 100 and all(t["primary_mechanism_tag"] == "主动取证" for t in autonomous)
     assert Counter(s for pair in pairs for s in pair["seeds"]) == Counter(
         j["seed"] for j in jobs if j["start"] == "autonomous"
     )
@@ -1847,11 +1860,21 @@ def test_libero_offline_loop_audit_and_turn_override(tmp_path, monkeypatch):
     assert "单臂控制" in (dest / "report.html").read_text()
     samples = list(iter_jsonl(dest / "candidates/sft_cot.jsonl"))
     assert len(samples) == 2 and all(len(s["images"]) == 2 for s in samples)
+    expected = derive_static_tags(job, env_id="libero")
+    for sample in samples + list(iter_jsonl(dest / "candidates/fast_measured_rollout.jsonl")):
+        assert expected.items() <= sample.items()
+    assert summary["capability_tag_counts"]["supervised_turns"]["coverage"]["铰链机关"] == 2
     assert "Executed prefix" in samples[1]["messages"][1]["content"]
     rows = list(iter_jsonl(tmp_path / "turns.jsonl"))
     assert all(r["eligibility"]["strict_rollout_pass"] for r in rows)
     for _, inputs in rethink_inputs(rows):
         assert len(build_rethink_request(**inputs, effort="medium").frames) == 2
+    assert all(expected.items() <= row.items() for row in rows)
+    rows[-1]["capability_tags"].append("扰动停手")
+    (tmp_path / "turns.jsonl").write_text("".join(compact(row) + "\n" for row in rows))
+    with pytest.raises(ValueError, match="capability"):
+        export(tmp_path, tmp_path / "bad-tags")
+    rows[-1].update(expected)
     rows[-1]["stop_observation"]["frames"].pop("agentview")
     (tmp_path / "turns.jsonl").write_text("".join(compact(row) + "\n" for row in rows))
     with pytest.raises(ValueError, match="Camera"):
@@ -1909,3 +1932,74 @@ def test_historical_candidate_compatibility(name, tmp_path):
     assert result["distribution_summary"]["accepted"] == 38
     for view in ("sft_cot.jsonl", "fast_measured_rollout.jsonl"):
         assert file_sha256(tmp_path / "candidates" / view) == file_sha256(source / "candidates" / view)
+
+
+def test_observed_correction_requires_success():
+    job = {"scenario": "dual_bin_sort", "start": "autonomous", "request_mode": "actions"}
+    turns = [{"feedback_in": ERROR}, {"eligibility": {"accepted": False}}]
+    assert "回执纠偏" not in derive_episode_tags(job, turns)["capability_tags"]
+    turns[-1]["eligibility"]["accepted"] = True
+    tags = derive_episode_tags(job, turns, is_mirror=True)
+    assert tags["capability_tags"] == ["方位消歧", "容器置入", "并行分拣", "主动取证", "回执纠偏"]
+    turns[0]["feedback_in"] = OK
+    assert "回执纠偏" not in derive_episode_tags(job, turns)["capability_tags"]
+
+
+def test_capability_tags_do_not_change_requests(tmp_path):
+    from wmllm.dataset.cot.plan_checkpoint import PlanCheckpoint
+
+    job = {"scenario": "dual_bin_sort", "start": "autonomous", "seed": 62236, "request_mode": "actions"}
+    profile = generate.get_sim_adapter()
+
+    def wire(item):
+        settings = generate.prepare({"model": "codex:gpt-6.3-astra", "jobs": [item]}, preflight=False)
+        (prepared,) = settings["jobs"]
+        identity = generate.request_identity(settings, "a" * 64, prepared["id"], generate.VERSION)
+        checkpoint = PlanCheckpoint(
+            SimpleNamespace(mode="single_call", backend="local"), tmp_path, None, identity, None
+        )
+        req, slow, fast = build_request(
+            "Release",
+            _observation(),
+            [],
+            mode=prepared["request_mode"],
+            limit=16,
+            effort=settings["effort"],
+            profile=generate.adapter_for(settings),
+        )
+        return (
+            profile.scene(prepared),
+            profile.binding(prepared),
+            identity,
+            checkpoint.request_digest(req),
+            compact(req.messages).encode(),
+            compact(slow).encode(),
+            compact(fast).encode(),
+        )
+
+    assert wire(job) == wire(dict(job, **derive_static_tags(job)))
+
+
+def test_early_v2_audit_still_binds_the_observation(tmp_path):
+    from dataclasses import replace
+
+    from wmllm.dataset.cot.audit.generate import _matches_request
+    from wmllm.dataset.cot.plan_checkpoint import PlanCheckpoint
+    from wmllm.dataset.cot.validation.generate import TRANSPORT, VERSION
+
+    profile = generate.get_sim_adapter()
+    checkpoint = PlanCheckpoint(
+        SimpleNamespace(mode="single_call", backend="local"), tmp_path, None, (), None
+    )
+    request, *_ = build_request("Release", _observation(), [], mode="action", limit=16, effort="medium")
+    system, developer, user = request.messages
+    historical = (
+        '\nReturn exactly {"think": string, "action_json": string}. Omit thinking tags. '
+        "Use the requested single-line compact control JSON as the second string."
+    )
+    content = developer["content"].replace(TRANSPORT, historical)
+    original = replace(request, messages=[system, dict(developer, content=content), user])
+    digest = checkpoint.request_digest(original)
+    assert _matches_request(checkpoint, request, digest, VERSION, profile)
+    changed = replace(request, messages=[system, developer, dict(user, content="Different")])
+    assert not _matches_request(checkpoint, changed, digest, VERSION, profile)

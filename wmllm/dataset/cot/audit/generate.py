@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 from collections import Counter, defaultdict
+from dataclasses import replace
 from html import escape
 from itertools import groupby
 from pathlib import Path
@@ -12,6 +13,14 @@ from types import SimpleNamespace
 
 from wmllm.protocols.robot_profile import source_part_keys
 
+from ..capabilities import (
+    CAPABILITY_COLUMNS,
+    MECHANISMS,
+    TAG_FIELDS,
+    TASKS,
+    derive_episode_tags,
+    validate_capability_tags,
+)
 from ..core.budget import extract_usage_metrics
 from ..core.codec import file_sha256, iter_jsonl, sha256_hex, write_jsonl
 from ..plan_checkpoint import PlanCheckpoint, compute_weighted_credits
@@ -28,6 +37,7 @@ from ..validation.generate import (
     SLOW,
     STARTS,
     TEACHER_GUIDANCE,
+    TRANSPORT,
     VERSION,
     build_rethink_request,
     classify_trajectory,
@@ -73,6 +83,23 @@ def _images(observation, profile):
         yield "images/" + sha256_hex(data) + extension, data
 
 
+def _matches_request(checkpoint, request, digest, version, profile):
+    if checkpoint.request_digest(request) == digest:
+        return True
+    # Early FineART v2 collections predate the explicit nonempty-think instruction.
+    # Verify their exact historical wire suffix without changing generation or replay.
+    if version != VERSION or profile.env_id != DEFAULT_ENV:
+        return False
+    system, developer, user = request.messages
+    old_suffix = (
+        '\nReturn exactly {"think": string, "action_json": string}. Omit thinking tags. '
+        "Use the requested single-line compact control JSON as the second string."
+    )
+    content = developer["content"].removesuffix(TRANSPORT) + old_suffix
+    original = replace(request, messages=[system, dict(developer, content=content), user])
+    return checkpoint.request_digest(original) == digest
+
+
 def _context(row, prior, job, settings, version, checkpoint):
     profile = adapter_for(settings)
     receipt = prior[-1]["execution"].get("feedback") if prior else None
@@ -106,7 +133,9 @@ def _context(row, prior, job, settings, version, checkpoint):
         ):
             raise ValueError("Unsafe supervision context")
     # The digest binds the actual camera bytes as well as text, schema and identity.
-    if not row["calls"] or checkpoint.request_digest(request) != row["calls"][0]["request_digest"]:
+    if not row["calls"] or not _matches_request(
+        checkpoint, request, row["calls"][0]["request_digest"], version, profile
+    ):
         raise ValueError("Original request or camera evidence changed")
     list(_images(observation, profile))
     return history
@@ -124,17 +153,24 @@ def _verify_candidate_images(source, rows, *, strict=False):
     for row, slow, fast in zip(selected, *(iter_jsonl(path) for path in views), strict=True):
         frames = list(_images(row["observation"], adapter_for(row)))
         expected = [relative for relative, _ in frames]
-        for sample in (slow, fast):
+        for quick, sample in ((False, slow), (True, fast)):
             if (
                 sample["episode_id"] != row["episode_id"]
                 or sample["turn"] != row["turn"]
                 or sample["images"] != expected
             ):
                 raise ValueError("Candidate images do not match the supervised turn")
-        if strict and (
-            slow != _candidate(row, expected, fast=False) or fast != _candidate(row, expected, fast=True)
-        ):
-            raise ValueError("Candidate content differs from verified messages")
+            validate_capability_tags(sample, allow_missing=True)
+            if "capability_tags" in sample and any(sample[k] != row[k] for k in TAG_FIELDS):
+                raise ValueError("Candidate capability tags differ from verified episode")
+            if strict:
+                expected_sample = _candidate(row, expected, fast=quick)
+                if "capability_tags" not in sample:
+                    # Pre-tag exports retain the same messages, images and eligibility.
+                    for key in TAG_FIELDS:
+                        expected_sample.pop(key, None)
+                if sample != expected_sample:
+                    raise ValueError("Candidate content differs from verified messages")
         for relative, data in frames:
             path = candidates / relative
             if not path.is_file() or path.read_bytes() != data:
@@ -463,6 +499,13 @@ def _verified_collection(source, legacy_controls=None):
                 raise ValueError("Execution disagrees with original plan")
         original_masks = [r["supervision"]["loss"] for r in turns]
         classify_trajectory(turns)
+        tags = derive_episode_tags(job, turns, env_id=profile.env_id)
+        tagged = "capability_tags" in job or "capability_tags" in turns[0]
+        for row in turns:
+            validate_capability_tags(row, allow_missing=not tagged)
+            if ("capability_tags" in row) != tagged or (tagged and any(row[k] != tags[k] for k in TAG_FIELDS)):
+                raise ValueError("Inconsistent episode capability tags")
+            row.update(tags)
         if any(
             mask is not row["supervision"]["loss"] for mask, row in zip(original_masks, turns, strict=True)
         ):
@@ -643,6 +686,35 @@ def _episode_reference():
     ]
 
 
+def capability_tag_counts(rows):
+    counts = {
+        scope: {
+            "primary_task": dict.fromkeys(TASKS, 0),
+            "primary_mechanism": dict.fromkeys(MECHANISMS, 0),
+            "coverage": dict.fromkeys(CAPABILITY_COLUMNS, 0),
+        }
+        for scope in ("all_episodes", "accepted_episodes", "supervised_turns")
+    }
+
+    def add(scope, tags, n=1):
+        result = counts[scope]
+        result["primary_task"][tags["primary_task_tag"]] += n
+        result["primary_mechanism"][tags["primary_mechanism_tag"]] += n
+        for label in tags["capability_tags"]:
+            result["coverage"][label] += n
+
+    for _, group in groupby(rows, key=lambda r: r["episode_id"]):
+        turns = list(group)
+        first = turns[0]
+        tags = first if "capability_tags" in first else derive_episode_tags(first, turns)
+        validate_capability_tags(tags)
+        add("all_episodes", tags)
+        if first["eligibility"]["accepted"]:
+            add("accepted_episodes", tags)
+        add("supervised_turns", tags, sum(r["supervision"]["loss"] for r in turns))
+    return counts
+
+
 def summarize(rows, revision=None):
     dist = distribution_summary(rows)
     batch = rows[-1]["batch"]
@@ -677,6 +749,7 @@ def summarize(rows, revision=None):
     direct["wall_seconds"] = round(sum(durations) / count, 4) if count and len(durations) == count else None
     return {
         "distribution_summary": dist,
+        "capability_tag_counts": capability_tag_counts(rows),
         "quota_telemetry": batch.get("quota_telemetry"),
         **({"rethink": revision} if revision else {}),
         "episode_pilot_200": _episode_reference(),
@@ -731,7 +804,8 @@ def _candidate(row, images, *, fast):
     metadata = sample.pop("metadata")
     if row.get("reasoning_version") == LEGACY_V1:
         # The original generate_v1 ledgers serialized split_group_id before turn.
-        metadata = {k: metadata[k] for k in ("episode_id", "split_group_id", "turn")}
+        fields = ("episode_id", "split_group_id", "turn", *TAG_FIELDS)
+        metadata = {k: metadata[k] for k in fields if k in metadata}
     return {**sample, **metadata, "eligibility": row["eligibility"]}
 
 

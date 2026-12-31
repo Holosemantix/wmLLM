@@ -452,9 +452,9 @@ def sim_vector(row, values):
 
 def validate_sim(rows, spans):
     """Check both independent partitions, including the non-record subtotal."""
-    if [r["number"] for r in rows] != list(range(5, 15)) or spans.get("B12") != (1, 3):
-        raise ValueError("仿真矩阵应为第 5–14 行，第 12 行为 B:D 合并规划汇总")
-    versions = {5: "0.1", 6: "0.1", 7: "0.2", 13: "1.1", 14: "1.1"}
+    if [r["number"] for r in rows] != list(range(5, 16)) or spans.get("B12") != (1, 3):
+        raise ValueError("仿真矩阵应为第 5–15 行，第 12 行为 B:D 合并规划汇总")
+    versions = {5: "0.1", 6: "0.1", 7: "0.2", 13: "1.1", 14: "1.1", 15: "1.2"}
     counts = {}
     totals = {}
     for entry in rows:
@@ -884,6 +884,7 @@ def export(docs=DOCS, check=False):
         json.loads(preview.read_text(encoding="utf-8")) if preview.exists() else {}
     )
     if previous.get("cells") != notebook["cells"]:
+        notebook["metadata"] = previous.get("metadata", {})
         updates[preview] = json.dumps(notebook, ensure_ascii=False, indent=1) + "\n"
     if check and updates:
         raise ValueError(

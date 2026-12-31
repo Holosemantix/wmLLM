@@ -2,7 +2,7 @@
   "version": "Sim-CoT V1.0",
   "count": 10000,
   "bank": "problem_bank_10k.jsonl",
-  "sha256": "d7a9366c7743926dcd8bf7b690439eb85c295d10ac23cd4fdca419c5fe078f6a",
+  "sha256": "266e4c06fecae9fadbe191048dc2b52a6778580d921db37a93705e8257076b0d",
   "task_columns": [
     "方位消歧",
     "深度净空",
@@ -299,7 +299,7 @@
       "env_id": "trossen_bimanual",
       "recipe": "recipes/shard_01_trossen.yaml",
       "count": 400,
-      "sha256": "1390b6a0d4af811e32ea9888c104790759731054ff0dfd21447864f94f8c6f51",
+      "sha256": "2d0e38b936a08b4dad7ed8c4fce98b625a6634b26fc01e032f0c0eb5840dd440",
       "modes": {
         "actions": 100,
         "rollout": 100,
@@ -318,7 +318,7 @@
       "env_id": "libero",
       "recipe": "recipes/shard_02_libero.yaml",
       "count": 400,
-      "sha256": "5388b006093d57fa323f989eac404b93bff6a5385d7e447bc1d3d73b55652f99",
+      "sha256": "69f7a2ca282006a1c72aebba84949ed6ca315a61b2a581621740e645ebe309e3",
       "modes": {
         "actions": 100,
         "rollout": 100,
@@ -334,7 +334,7 @@
       "env_id": "inspatio_mujoco",
       "recipe": "recipes/shard_03_inspatio.yaml",
       "count": 128,
-      "sha256": "277795a3956559d7b29469268dd455ba9cf70bf01cc1dbbe77e7e705517931ff",
+      "sha256": "6f86bf29bad1cc656b870fd6f7cf9cdc8e5c0c1fe1239a6f0e082fc4b931edb1",
       "modes": {
         "actions": 64,
         "adaptive": 64
@@ -348,7 +348,7 @@
       "env_id": "robotwin",
       "recipe": "recipes/shard_04_robotwin.yaml",
       "count": 418,
-      "sha256": "8128e0416acc6f04e87c11918a0922c1686031765d7d5fadce5b33d5d880c98d",
+      "sha256": "6f559d20e6778039705e9d8088b19d427b2a943654fe2a974b58ce5f9d8eb8d3",
       "modes": {
         "actions": 105,
         "rollout": 105,
@@ -364,7 +364,7 @@
       "env_id": "trossen_bimanual",
       "recipe": "recipes/shard_05_trossen.yaml",
       "count": 400,
-      "sha256": "4b5f67a24ba6868f0a8f2d21aa5978cc2061dcf1e8192642e322f5eb8c524adf",
+      "sha256": "a2b883cd762664395753d4453469ee90c5d027aa5c71fea2e885570281e8a539",
       "modes": {
         "rollout": 100,
         "adaptive": 100,
@@ -383,7 +383,7 @@
       "env_id": "libero",
       "recipe": "recipes/shard_06_libero.yaml",
       "count": 400,
-      "sha256": "fb4cc62e5f2f1691f07ba6586d252e8e33ba6ee6e6f2d9cfbf486c30eeb89cb5",
+      "sha256": "8cb8055a541c7f3ee1f781a3af547de182f6a2bbc18adc9dc8e73b227f0aaa7b",
       "modes": {
         "actions": 100,
         "rollout": 100,
@@ -399,7 +399,7 @@
       "env_id": "inspatio_mujoco",
       "recipe": "recipes/shard_07_inspatio.yaml",
       "count": 128,
-      "sha256": "e82550078c923453744a024ae823ea1c752d5738ac1687b9ef5e2ab78d36b4cc",
+      "sha256": "494f8350cd3f01dc522627e04228bbdb64fbddb63cba95f50e396d3b0f9763ba",
       "modes": {
         "rollout": 128
       },
@@ -412,7 +412,7 @@
       "env_id": "robotwin",
       "recipe": "recipes/shard_08_robotwin.yaml",
       "count": 418,
-      "sha256": "ff68102ce795310019e7aa96b4143b799afbb29cf19669da6a492415bb32bdfd",
+      "sha256": "5cd08c4596a05d812254090701c93d67cce391405ea2bf605bd79f414bfc0ca8",
       "modes": {
         "adaptive": 105,
         "action": 105,
@@ -428,7 +428,7 @@
       "env_id": "trossen_bimanual",
       "recipe": "recipes/shard_09_trossen.yaml",
       "count": 400,
-      "sha256": "2481e9725fec003372d8bca9710157571849b2fa423cdde3bc12b64c05a66470",
+      "sha256": "2fe9942364b1d5aa5c8e6ef61b13457fbba6773193ff51657e39b78acae60062",
       "modes": {
         "adaptive": 100,
         "action": 100,
@@ -447,7 +447,7 @@
       "env_id": "libero",
       "recipe": "recipes/shard_10_libero.yaml",
       "count": 400,
-      "sha256": "e257948813b08e1966ff9779430ffeec2869289f256d3c188974770f38e9875e",
+      "sha256": "068c9e9da1c919bf341fd6c46332256ddc4f91f158fae99f8f785850b739fa98",
       "modes": {
         "actions": 100,
         "rollout": 101,
@@ -463,7 +463,7 @@
       "env_id": "robotwin",
       "recipe": "recipes/shard_11_robotwin.yaml",
       "count": 418,
-      "sha256": "8878c7b60ab026078fa5cc2f5ae42b7c466df3ce58b1e61e21e8d2abad1df3ca",
+      "sha256": "f23dd56429383a7803a7d42ffe9d71f31b491e4db798950ad76f9c3cb6090689",
       "modes": {
         "actions": 105,
         "rollout": 105,
@@ -479,7 +479,7 @@
       "env_id": "trossen_bimanual",
       "recipe": "recipes/shard_12_trossen.yaml",
       "count": 400,
-      "sha256": "70471bc1426c599751943d0b65ee1811f859dd973dc886abf604316f08e8d99f",
+      "sha256": "d44b478e0ac71b5de5ac0cc7965083a6a5f065d8aa8e120cf80f3d39969dcc79",
       "modes": {
         "action": 100,
         "actions": 100,
@@ -498,7 +498,7 @@
       "env_id": "libero",
       "recipe": "recipes/shard_13_libero.yaml",
       "count": 400,
-      "sha256": "bcd01c657154f6d65e50fa0fb945620f935979ef9ccf565dc6f08bd8b665cf21",
+      "sha256": "3fbccc1f197322232cea0a8740f307021b18ce1c6152e33727e95eb28d011a83",
       "modes": {
         "action": 100,
         "actions": 100,
@@ -514,7 +514,7 @@
       "env_id": "robotwin",
       "recipe": "recipes/shard_14_robotwin.yaml",
       "count": 418,
-      "sha256": "7a576058492da5eb193a60a626516b3a477351a5806604560645bf121ac89eff",
+      "sha256": "1ba0d9ab9862ece0fc6bb1d88a781218f75cc6aeb7876348a0f582c6c807bc61",
       "modes": {
         "rollout": 105,
         "adaptive": 105,
@@ -530,7 +530,7 @@
       "env_id": "trossen_bimanual",
       "recipe": "recipes/shard_15_trossen.yaml",
       "count": 400,
-      "sha256": "c632e0d819a6e74bea5eef35020895da64b126b779f9ca086bfa91cbea481c04",
+      "sha256": "97c5ddb01d35ffc5650c0829d08561227100d6969085845c6a1a29ca8313c49b",
       "modes": {
         "actions": 100,
         "rollout": 100,
@@ -549,7 +549,7 @@
       "env_id": "libero",
       "recipe": "recipes/shard_16_libero.yaml",
       "count": 400,
-      "sha256": "7fd1fd1ea1de88f37640d0b414af4a149b1cbbe8d74e2299f1b0092a820bc035",
+      "sha256": "1c6f4c568a6f214e17c061d957c012fbc78689c338e1f62421ed6ab0997e71db",
       "modes": {
         "action": 100,
         "actions": 100,
@@ -565,7 +565,7 @@
       "env_id": "robotwin",
       "recipe": "recipes/shard_17_robotwin.yaml",
       "count": 418,
-      "sha256": "9b9df7f6c39233632d7e9d90224059aadccf7003c609e8f2300b4572412e7cdb",
+      "sha256": "64b635a6373d26aed7a3f6cd525ccde4c46f28c119a1297bab7158399d272a8c",
       "modes": {
         "action": 105,
         "actions": 105,
@@ -581,7 +581,7 @@
       "env_id": "trossen_bimanual",
       "recipe": "recipes/shard_18_trossen.yaml",
       "count": 400,
-      "sha256": "2b458933c835aee295b162c0868e6a2bd875f389e580780d62b43a7a6ea16a07",
+      "sha256": "d0b2e3034aed5a75af6d68cd7110c46664963e2349a8d9a85ddf859132187d9c",
       "modes": {
         "rollout": 100,
         "adaptive": 100,
@@ -600,7 +600,7 @@
       "env_id": "libero",
       "recipe": "recipes/shard_19_libero.yaml",
       "count": 400,
-      "sha256": "d3c4967e0642d266db862dc4f9da1570588cff3fa5bab2dbb4cd38976744d697",
+      "sha256": "f618f2684df08fa11a8220be504cd1d7411c02c05c5e0162e0f4afb04f7e6e5d",
       "modes": {
         "adaptive": 100,
         "action": 100,
@@ -616,7 +616,7 @@
       "env_id": "robotwin",
       "recipe": "recipes/shard_20_robotwin.yaml",
       "count": 418,
-      "sha256": "991f7eeba24b6bafa9a1e019fc5696e3de5b3f8f3bbcd3961484d357a1630106",
+      "sha256": "87da8a5de3bfe253f9392c39f5284f0a25f290f878baecb9f3b35fbb764e583c",
       "modes": {
         "rollout": 105,
         "adaptive": 105,
@@ -632,7 +632,7 @@
       "env_id": "trossen_bimanual",
       "recipe": "recipes/shard_21_trossen.yaml",
       "count": 400,
-      "sha256": "038f6c781f2563d68af44009fbffa5529b0b6457e9661b22e4927f7247d1913d",
+      "sha256": "398786ac17c0ca4bb0e794a2db41461e8eaea678e07a45aec2db1984a3f6fdaf",
       "modes": {
         "adaptive": 100,
         "action": 100,
@@ -651,7 +651,7 @@
       "env_id": "libero",
       "recipe": "recipes/shard_22_libero.yaml",
       "count": 400,
-      "sha256": "d065388ce8fa596021bb64189647e935057e5facad895be7cdf824792ffd3d60",
+      "sha256": "5c5a8edcb2049e5eae9bca0e30c8663953a5d01eebf120faa16727440556d5f8",
       "modes": {
         "adaptive": 100,
         "action": 101,
@@ -667,7 +667,7 @@
       "env_id": "robotwin",
       "recipe": "recipes/shard_23_robotwin.yaml",
       "count": 418,
-      "sha256": "809755aa1423fdf1839bd5f38770db0335ee7e5727faccdfb94200dfabd666d3",
+      "sha256": "687499bc89846571cd378f4ea7c5a5b3d5a846ffd82c42bd8cf06f2dacb63336",
       "modes": {
         "adaptive": 105,
         "action": 105,
@@ -683,7 +683,7 @@
       "env_id": "trossen_bimanual",
       "recipe": "recipes/shard_24_trossen.yaml",
       "count": 400,
-      "sha256": "e5168d81c3a252b0dd5462051131d2c102029778639aafbead83906082a19ab2",
+      "sha256": "f962c08664db6986b6605a34cab2c57e514aec610309b6b0d7687d32249cb829",
       "modes": {
         "action": 100,
         "actions": 100,
@@ -702,7 +702,7 @@
       "env_id": "libero",
       "recipe": "recipes/shard_25_libero.yaml",
       "count": 400,
-      "sha256": "d52267f5e53ed78d5923a72ad9a83461ab2e097b795e49ca377ca9576c6b01a5",
+      "sha256": "ae302fadb78add8fb23f2c3e31d6cc158f0de5e46a0254bc52e7e69bad90e6ed",
       "modes": {
         "rollout": 100,
         "adaptive": 100,
@@ -718,7 +718,7 @@
       "env_id": "robotwin",
       "recipe": "recipes/shard_26_robotwin.yaml",
       "count": 418,
-      "sha256": "9031087c71f4ed064072ab40c3aff806ade088ff0a4dfbd52159e1b5105692ce",
+      "sha256": "1703e0402c8e3b5f37f73cc86d247cb13c6d993c435aa9a62885acc2d3389dea",
       "modes": {
         "actions": 105,
         "rollout": 105,

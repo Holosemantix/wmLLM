@@ -7,7 +7,7 @@ import pytest
 
 from wmllm.api.types import ArmState
 from wmllm.dataset.cot.annotate.generate import build_request
-from wmllm.dataset.cot.sft_assembly import adapt_generated, assemble_sft
+from wmllm.dataset.cot.sft_assembly import CoTSFTDataset, adapt_generated, assemble_sft
 from wmllm.dataset.cot.sim_adapters import get_sim_adapter
 from wmllm.dataset.cot.validation.generate import compact, measured_outcome
 from wmllm.protocols.robot_profile import source_part_keys
@@ -70,6 +70,18 @@ def test_generated_profile_projection(profile, reading, full):
     sample = assemble_sft(spec, think_mode="fast")
     assert sample["messages"][:-1] == fast
     assert json.loads(sample["messages"][-1]["content"])["rollout"][0]["outcome"] == outcome
+    tags = {
+        "primary_task_tag": "容器置入",
+        "primary_mechanism_tag": "标准自主",
+        "capability_tags": ["深度净空", "容器置入", "标准自主"],
+    }
+    for mode in ("cot", "fast"):
+        tagged = CoTSFTDataset([dict(row, **tags)], adapter=adapt_generated, think_mode=mode)[0]
+        assert tags.items() <= tagged["metadata"].items()
+        assert (
+            compact(tagged["messages"]).encode()
+            == compact(assemble_sft(spec, think_mode=mode)["messages"]).encode()
+        )
     with pytest.raises(ValueError, match="Image count"):
         assemble_sft(replace(spec, images=spec.images[:-1]))
     frames["future"] = "ZmFrZQ=="

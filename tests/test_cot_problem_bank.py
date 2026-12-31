@@ -12,6 +12,12 @@ from scripts.cot import run_v1_10k_production as runner
 from wmllm.dataset.cot import generate
 from wmllm.dataset.cot import problem_bank as bank
 from wmllm.dataset.cot import sim_adapters as sim
+from wmllm.dataset.cot.capabilities import (
+    CAPABILITY_COLUMNS,
+    TAG_FIELDS,
+    derive_static_tags,
+    validate_capability_tags,
+)
 from wmllm.dataset.cot.core.codec import file_sha256, iter_jsonl
 from wmllm.paths import current_paths, use_paths
 
@@ -69,6 +75,12 @@ def test_all_cards_and_recipes(built):
                 assert c["problem_id"] == job["id"] and job.items() <= c.items()
                 assert c["task_col"] == manifest["task_map"][env][job["scenario"]]
                 assert c["mechanism_col"] in bank.MECHANISMS
+                validate_capability_tags(job)
+                validate_capability_tags(c)
+                assert c["primary_task_tag"] == c["task_col"]
+                assert c["primary_mechanism_tag"] == c["mechanism_col"]
+                raw = {k: v for k, v in c.items() if k not in TAG_FIELDS}
+                assert derive_static_tags(raw).items() <= job.items()
                 matrix[env].update([c["task_col"], c["mechanism_col"]])
     assert pos == 10000
     for env, counts in manifest["matrix"].items():
@@ -367,6 +379,100 @@ def test_running_quota_pause(production, monkeypatch, readings, ticks, reason, l
     assert stopped == [123] and state["current_shard"] is None
     assert list(times) == [] and "quota_warning" not in state
     assert state["stop_reason"] == reason and state["used_percent"] == last
+    assert state["progress"]["completed_episodes"] == 5 and not state["completed_shards"]
+
+
+def test_capability_contract():
+    assert CAPABILITY_COLUMNS == tuple(bank.TASKS + bank.MECHANISMS)
+    assert len(set(CAPABILITY_COLUMNS)) == 24
+    record = {"primary_task_tag": "并行分拣", "primary_mechanism_tag": "标准自主"}
+    validate_capability_tags({}, allow_missing=True)
+    validate_capability_tags(dict(record, capability_tags=["并行分拣", "标准自主"]))
+    for tags in (
+        None,
+        [],
+        ["并行分拣"],
+        "标准自主",
+        ["标准自主", "并行分拣"],
+        ["并行分拣", "标准自主", "标准自主"],
+        ["并行分拣", "标准自主", "Real2Sim"],
+    ):
+        with pytest.raises(ValueError):
+            validate_capability_tags(dict(record, capability_tags=tags), allow_missing=True)
+    with pytest.raises(ValueError):
+        validate_capability_tags(record, allow_missing=True)
+
+
+@pytest.mark.parametrize(
+    "env,name,expected",
+    [
+        (
+            "libero",
+            "KITCHEN_SCENE10_put_the_butter_at_the_front_in_the_top_drawer_of_the_cabinet_and_close_it",
+            ["方位消歧", "容器置入", "铰链机关", "长程编排"],
+        ),
+        (
+            "libero",
+            "KITCHEN_SCENE3_turn_on_the_stove_and_put_the_frying_pan_on_it",
+            ["开关触控", "长程编排"],
+        ),
+        ("robotwin", "put_object_cabinet", ["深度净空", "容器置入", "铰链机关"]),
+        ("robotwin", "blocks_ranking_size", ["方位消歧", "堆叠排序"]),
+        ("inspatio_mujoco", "piper_retail", ["深度净空", "容器置入", "并行分拣"]),
+        (sim.DEFAULT_ENV, "hold_and_pull", ["深度净空", "铰链机关", "按稳抽拉"]),
+    ],
+)
+def test_compound_tasks(env, name, expected):
+    job = {"scenario": name, "start": "autonomous", "request_mode": "actions"}
+    assert derive_static_tags(job, env_id=env)["capability_tags"] == [*expected, "标准自主"]
+
+
+def test_offline_tag_migration_only_changes_metadata(tmp_path):
+    from wmllm.dataset.cot.backfill import migrate_collection
+
+    job = {
+        "id": "a",
+        "seed": 62236,
+        "scenario": "dual_bin_sort",
+        "start": "autonomous",
+        "request_mode": "action",
+    }
+    sample = {
+        "episode_id": "a",
+        "turn": 2,
+        "split_group_id": "layout",
+        "messages": [{"role": "user", "content": "Move"}],
+        "eligibility": {"accepted": True},
+    }
+    row = dict(job, **sample, supervision={"loss": True}, feedback_in={"status": "error"})
+    first = dict(row, turn=1, feedback_in={}, supervision={"loss": False})
+    (tmp_path / "manifest.json").write_text(json.dumps({"settings": {"jobs": [job]}}))
+    (tmp_path / "turns.jsonl").write_text(json.dumps(first) + "\n" + json.dumps(row) + "\n")
+    (tmp_path / "candidates").mkdir()
+    for view in ("sft_cot.jsonl", "fast_measured_rollout.jsonl"):
+        (tmp_path / "candidates" / view).write_text(json.dumps(sample) + "\n")
+    dist = {"trajectories": 1, "accepted": 1, "supervised_turns": {"action": 1}}
+    (tmp_path / "summary.json").write_text(json.dumps({"distribution_summary": dist}))
+    updates = {}
+    rows = migrate_collection(tmp_path, updates)
+    assert len(updates) == 5 and "capability_tags" not in next(iter_jsonl(tmp_path / "turns.jsonl"))
     assert (
-        state["progress"]["completed_episodes"] == 5 and not state["completed_shards"]
+        rows[0]["capability_tags"]
+        == rows[1]["capability_tags"]
+        == [
+            "方位消歧",
+            "容器置入",
+            "并行分拣",
+            "主动取证",
+            "回执纠偏",
+        ]
     )
+    for path, data in updates.items():
+        bank._write(path, data)
+    for path in (tmp_path / "candidates").iterdir():
+        candidate = next(iter_jsonl(path))
+        assert {k: v for k, v in candidate.items() if k not in TAG_FIELDS} == sample
+        assert candidate["capability_tags"] == rows[0]["capability_tags"]
+    again = {}
+    migrate_collection(tmp_path, again)
+    assert not again

@@ -402,6 +402,11 @@ footer {padding:38px 0 54px;display:flex;justify-content:space-between}
 <a href="#sim-matrix"><b>34.56% · 自研真机对齐环境</b>FineART Bimanual 五族各 640 题，共 3,200 题。InSpatio Retail 的 128 个签名训练布局各用两种请求方式，共 256 题。</a>
 <a href="#steps"><b>程序化扩展 · L2 / L3</b>给同一批任务换几何位置、截取检查点、注入故障或制造回执偏差。派生题跟父题一起划分训练集与评测集，不另加来源占比。</a>
 </div>
+<h4 class="gap">样本字段契约 · 怎样读一条轨迹的能力标签？</h4>
+<p>每张题卡用 <code>primary_task_tag</code> 和 <code>primary_mechanism_tag</code> 分别记录一项主任务和一项主机制。排产时两轴各计一次。样本级多标签 <code>capability_tags</code> 是按大表 E4:AB4 列序去重的字符串列表，只取 24 个四字能力名。每个轴可以有单标签或多标签，完整列表同时包含两个主标签。</p>
+<p>例如，镜像双箱分拣的主任务为“并行分拣”，主机制为“主动取证”，还覆盖“方位消歧”和“容器置入”。若收到异常回执后成功纠正并通过验收，整局再加“回执纠偏”。同局各轮共享标签，慢、快样本共用的监督轮只计一次。标签只用于分布统计与筛选，不进入教师提示或学生消息。</p>
+<h4 class="gap">纵轴扩展 · 首帧真机 → Real2Sim 无头仿真探索</h4>
+<p>先把真机首帧的多视角画面与实测位姿对齐，用它们初始化无头数字孪生，再在仿真中闭环试探、执行和纠错。这一步决定场景与数据来源如何构造，归入纵轴 A:D 的版本、引擎、任务资产与本体行分组。生成的轨迹仍按横轴 24 项具身能力标注。大表第 15 行已为 <a href="#sim-matrix">Sim-CoT V1.2</a> 预留 120 题，二期扩建真机首帧重建场景后再排产。</p>
 <h4 class="gap">怎样从任务得到监督轨迹？</h4>
 <div class="grid gap">
 <div><h4>自主完成与检查点接管</h4>从初态一直做到结束，检验长程规划。也可从已验证的中间状态接管，集中练习插装、对齐或松爪。两类分别计数。</div>
@@ -1143,7 +1148,7 @@ The current camera frames follow. Write "subtask" first. Return a "rollout" arra
 <p class="lead">扩充时先选能力缺口，再选能测出差异的场景。用同一张题卡复现起点，允许多种动作解法，由独立判题器检查真实结果。</p>
 <div class="grid three links gap">
 <a href="#problem-taxonomy"><b>要考什么 →</b>五组能力与 24 项子能力</a>
-<a href="#sim-matrix"><b>在哪里考 →</b>四层技术栈，七类来源</a>
+<a href="#sim-matrix"><b>在哪里考 →</b>四层技术栈，八类来源</a>
 <a href="#steps"><b>怎样入库 →</b>四条建题路径，三道门禁</a>
 </div>
 <h3 id="rua-data">5.1　为什么要建具身推理题库？</h3>
@@ -1291,7 +1296,7 @@ The current camera frames follow. Write "subtask" first. Return a "rollout" arra
 </tbody></table></div>
 <p class="gap">切入形态与难度单独记录。<b>L1</b> 从标准初态自主执行（autonomous）。<b>L2</b> 使用几何配对变体或中途检查点接管（checkpoint_takeover）。<b>L3</b> 注入物理异常（failure_recovery）或闭环反馈纠偏（feedback_self_correction）。分层报告自主完成率、接管成功率与有效恢复率。</p>
 <h3 id="environment">5.3　全量仿真环境 · 能力与留出边界</h3>
-<p>对照七类来源，先确认资产和本体，再查接入状态与评测留出范围。下表分别标明任务、布局、组合和连续子任务，不能直接相加。<strong>4 类在线即用适配器已接入</strong>，其中 P1 当前只接受自主起点。每个本体都要在对应运行时验证标定与判题器。</p>
+<p>对照八类来源，先确认资产和本体，再查接入状态与评测留出范围。下表分别标明任务、布局、组合和连续子任务，不能直接相加。<strong>4 类在线即用适配器已接入</strong>，其中 P1 当前只接受自主起点。每个本体都要在对应运行时验证标定与判题器。</p>
 <div class="sheet stack"><table id="sim-matrix">
 <thead><tr><th>来源与运行时</th><th>第 1 层<br>物理引擎</th><th>第 2 层<br>框架与规划控制</th><th>第 3 层<br>任务环境与场景资产</th><th>第 4 层<br>机器人本体与视角</th><th>起点与接入状态</th><th>评测留出红线</th></tr></thead><tbody>
 <tr data-env="trossen_bimanual"><th>P0 · 自研<code>fineart-mujoco-py310</code></th><td data-label="第 1 层 物理引擎">MuJoCo</td><td data-label="第 2 层 框架与规划控制">原生 IK / 阻抗控制</td><td data-label="第 3 层 任务环境与场景资产">FineART Bimanual<br>5 个任务族</td><td data-label="第 4 层 机器人本体与视角">Trossen VX300s 2 × 6<br>高位、低位、双腕</td><td data-label="起点与接入状态">自主、检查点接管、故障恢复、回执纠错<br>试产待核验</td><td data-label="评测留出红线">排除 114 个评测种子、Pilot、Batch 1、Batch 2 及所有相同物理布局。</td></tr>
@@ -1300,6 +1305,7 @@ The current camera frames follow. Write "subtask" first. Return a "rollout" arra
 <tr data-env="robotwin"><th>P1 · 开源<code>robotwin</code></th><td data-label="第 1 层 物理引擎">PhysX</td><td data-label="第 2 层 框架与规划控制">SAPIEN + CuRobo</td><td data-label="第 3 层 任务环境与场景资产">RoboTwin 2.0<br>50 项任务</td><td data-label="第 4 层 机器人本体与视角">Aloha、ARX-X5、AgileX PiPER、UR5 2 × 6 或 Franka Panda 2 × 7<br>头部、双腕</td><td data-label="起点与接入状态">自主 · 多本体双臂协作<br>仅 Aloha 已冒烟</td><td data-label="评测留出红线">排除 NanoAstra 全 10 轮的 44 个种子和 500 个任务与种子组合。</td></tr>
 <tr data-env="simpler"><th>P2 · 开源<code>simpler-py310</code></th><td data-label="第 1 层 物理引擎">PhysX</td><td data-label="第 2 层 框架与规划控制">SAPIEN + ManiSkill2</td><td data-label="第 3 层 任务环境与场景资产">SimplerEnv<br>Bridge V2 厨房、RT-1 抽屉与取放</td><td data-label="第 4 层 机器人本体与视角">WidowX-250S 6 或 Google Robot 7<br>外部相机</td><td data-label="起点与接入状态">计划在线 · 单臂操作</td><td data-label="评测留出红线">另建训练场景，排除评测初始化。</td></tr>
 <tr data-env="nero_mujoco"><th>P2 · 自研<code>swift-py311</code></th><td data-label="第 1 层 物理引擎">MuJoCo</td><td data-label="第 2 层 框架与规划控制">自研控制与示教接口</td><td data-label="第 3 层 任务环境与场景资产">Nero Granular &amp; Foldyard<br>36 种倒米组合与 Foldyard 折叠示教</td><td data-label="第 4 层 机器人本体与视角">AgileX Nero 2 × 7<br>头部相机</td><td data-label="起点与接入状态">计划在线 · 颗粒倾倒与示教</td><td data-label="评测留出红线">按容器、布局和示教轨迹分别隔离。</td></tr>
+<tr data-env="real2sim_headless"><th>P2 · 自研<code>inspatio-py312 / swift-py311</code></th><td data-label="第 1 层 物理引擎">MuJoCo</td><td data-label="第 2 层 框架与规划控制">首帧真机入仿 + 无头闭环探索</td><td data-label="第 3 层 任务环境与场景资产">Real2Sim 首帧真机孪生<br>Sim-CoT V1.2 行分组 · 120 题储备</td><td data-label="第 4 层 机器人本体与视角">AgileX PiPER、Trossen VX300s 2 × 6 或 AgileX Nero 2 × 7<br>正面或头部、双腕</td><td data-label="起点与接入状态">首帧画面与实测位姿对齐<br>计划在线 · 二期储备</td><td data-label="评测留出红线">隔离真机评测采集及匹配的数字孪生种子。</td></tr>
 <tr data-env="spar_cosft_sim"><th>P3 · 开源离线<code>offline</code></th><td data-label="第 1 层 物理引擎">—</td><td data-label="第 2 层 框架与规划控制">录像、状态与控制回放</td><td data-label="第 3 层 任务环境与场景资产">SPAR-CoSFT-Sim<br>RoboCasa / CALVIN / RoboDojo<br>RoboCasa 24 类厨房、CALVIN 5 连续子任务、RoboDojo 双臂</td><td data-label="第 4 层 机器人本体与视角">Franka Panda 7 或 ARX-X5 2 × 6<br>按来源取外部与腕部视角</td><td data-label="起点与接入状态">离线 · 切窗与事后打标</td><td data-label="评测留出红线">按来源、原始整集和任务分区，同一轨迹不得跨分区。</td></tr>
 </tbody></table></div>
 <p class="note">接入验证范围　三套 P1 环境均已使用本地模拟教师通过完整采集与导出审计核验。LIBERO-90 的 KITCHEN_SCENE10 关抽屉运行 1800 物理步，验证原生成功判定和双模导出。InSpatio 的 piper_retail s20017 运行 1380 物理步，验证三视角、控制与入篮判定。RoboTwin 的 handover_block s1 仅以 Aloha 步进 200 物理步。其余本体须逐一标定。</p>

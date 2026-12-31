@@ -10,6 +10,7 @@ from pathlib import Path
 from wmllm.api.protocol import EefDeltaProtocol
 from wmllm.protocols.robot_profile import robot_profiles, source_part_keys
 
+from .capabilities import TAG_FIELDS, derive_episode_tags, validate_capability_tags
 from .sim_adapters import SimEnvAdapter, adapter_for
 from .validation.forward import (
     LEGACY_DISTILL,
@@ -226,6 +227,10 @@ def adapt_generated(row, images=None, *, history=None):
         user = row["messages"][-1]["content"]
         prefix = user.partition("\nExecuted prefix (oldest first)\n")[2]
         history = json.loads(prefix.splitlines()[0]) if prefix else ()
+    validate_capability_tags(row, allow_missing=True)
+    tags = {key: row[key] for key in TAG_FIELDS if key in row}
+    if not tags and "scenario" in row and "start" in row:
+        tags = derive_episode_tags(row, [row], env_id=adapter.env_id)
     version = row.get("reasoning_version")
     return SFTSpec(
         task=row["instruction"],
@@ -245,6 +250,7 @@ def adapt_generated(row, images=None, *, history=None):
             "episode_id": row["episode_id"],
             "turn": row["turn"],
             "split_group_id": row["layout_hash"],
+            **tags,
         },
     )
 

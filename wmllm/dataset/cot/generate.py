@@ -17,6 +17,7 @@ from wmllm.agent.backends import create_invoker
 from wmllm.agent.backends.model_spec import parse_model_spec
 
 from .annotate.generate import build_request, build_rethink_request, decide
+from .capabilities import TAG_FIELDS, derive_episode_tags
 from .core.budget import BudgetedInvokerProxy, TokenBudgetTracker, extract_usage_metrics
 from .core.codec import file_sha256, iter_jsonl, write_jsonl
 from .core.contracts import BudgetExceededError, ReplayError
@@ -79,7 +80,7 @@ def _preflight(options):
         if exclude is None:
             # A historical recipe may itself be previewed. IDs are assigned by prepare().
             def signature(batch):
-                return [{k: v for k, v in job.items() if k != "id"} for job in batch]
+                return [{k: v for k, v in job.items() if k not in ("id", *TAG_FIELDS)} for job in batch]
 
             exclude = all(signature(jobs) != signature(batch) for batch in batches)
         if exclude:
@@ -402,6 +403,9 @@ def _episode(env, options, job, layout, checkpoint, tracker):
         if "error" in row or row["execution"]["task_success"] or "C" in row["execution"].get("pair", {}):
             break
     classify_trajectory(rows)
+    tags = derive_episode_tags(job, rows, env_id=profile.env_id)
+    for row in rows:
+        row.update(tags)
     rows[-1]["episode_wall_seconds"] = time.monotonic() - start_time
     return rows
 

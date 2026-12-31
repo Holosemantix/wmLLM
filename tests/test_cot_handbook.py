@@ -377,7 +377,11 @@ def test_problem_bank_and_diagrams():
 def test_simulator_rows_match_catalog():
     rows = table_rows("sim-matrix")
     ids = re.findall(r'<tr data-env="([^"]+)">', HTML)
-    assert ids == list(SIM_EXPANSION_CATALOG) and len(rows) == 7
+    assert ids == list(SIM_EXPANSION_CATALOG) and len(rows) == 8
+    assert "real2sim_headless" not in SIM_ENV_ADAPTERS and len(SIM_ENV_ADAPTERS) == 4
+    chapter = HTML.split('<section id="cot-sources">')[1].split("</section>")[0]
+    for term in ("primary_task_tag", "primary_mechanism_tag", "capability_tags", "首帧真机 → Real2Sim 无头仿真探索"):
+        assert term in chapter
     checks = {
         "trossen_bimanual": ("FineART Bimanual", "Trossen VX300s", "5 个任务族", "故障恢复", "114"),
         "libero": ("LIBERO-90", "Panda", "90 项", "自主", "LIBERO-Plus"),
@@ -385,6 +389,7 @@ def test_simulator_rows_match_catalog():
         "robotwin": ("RoboTwin 2.0", "Aloha", "50 项", "自主", "NanoAstra"),
         "simpler": ("SimplerEnv", "WidowX", "RT-1", "计划在线", "评测初始化"),
         "nero_mujoco": ("Nero", "Nero", "36", "示教", "容器"),
+        "real2sim_headless": ("Real2Sim 首帧真机孪生", "Nero", "Sim-CoT V1.2", "二期储备", "真机评测"),
         "spar_cosft_sim": ("SPAR-CoSFT-Sim", "ARX-X5", "24 类", "离线", "原始整集"),
     }
     for key, row in zip(ids, rows, strict=True):
