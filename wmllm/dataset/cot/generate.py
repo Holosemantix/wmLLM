@@ -5,12 +5,14 @@ from __future__ import annotations
 import argparse
 import inspect
 import json
+import os
 import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, closing
 from functools import lru_cache, partial
+from itertools import count
 from pathlib import Path
 
 from wmllm.agent.backends import create_invoker
@@ -21,7 +23,7 @@ from .capabilities import TAG_FIELDS, derive_episode_tags
 from .core.budget import BudgetedInvokerProxy, TokenBudgetTracker, extract_usage_metrics
 from .core.codec import file_sha256, iter_jsonl, write_jsonl
 from .core.contracts import BudgetExceededError, ReplayError
-from .core.scheduling import InvokerPool
+from .core.scheduling import InvokerPool, ModelUnavailable, failure_signal
 from .plan_checkpoint import PlanCheckpoint, compute_weighted_credits, rotating_invoker
 from .sim_adapters import (
     CALIBRATION,
@@ -60,13 +62,70 @@ DEFAULTS = {
 }
 
 
-def simulator(env_id=DEFAULT_ENV):
-    return get_sim_adapter(env_id).factory()
+SCHEDULE_KEYS = ("concurrency_profile", "sim_gpus", "workers", "slots", "initial_slots")
+
+
+def _sim_gpus(value):
+    devices = value.split(",") if isinstance(value, str) else value
+    if not isinstance(devices, (list, tuple)) or not devices or any(
+        not re.fullmatch(r"[0-9]+", str(device)) for device in devices
+    ):
+        raise ValueError("sim_gpus must be comma-separated non-negative device IDs")
+    devices = [str(int(device)) for device in devices]
+    if len(set(devices)) != len(devices):
+        raise ValueError("Duplicate sim_gpus device")
+    return devices
+
+
+def add_schedule_arguments(parser):
+    def positive(value):
+        value = int(value)
+        if value < 1:
+            raise argparse.ArgumentTypeError("Expected a positive integer")
+        return value
+
+    parser.add_argument("--concurrency-profile", choices=("recipe", "batch"), help="default: recipe")
+    parser.add_argument("--sim-gpus", type=_sim_gpus, help="Physical GPU IDs (default: WM_SIM_GPUS)")
+    parser.add_argument("--workers", type=positive)
+    parser.add_argument("--slots", type=positive)
+    parser.add_argument("--initial-slots", type=positive)
+
+
+def schedule_arguments(args):
+    return {k: v for k, v in vars(args).items() if k in SCHEDULE_KEYS and v is not None}
+
+
+def _collection_options(fields, overrides):
+    options = {**DEFAULTS, **fields, **overrides, "stage": "collect"}
+    profile = options.get("concurrency_profile", "recipe")
+    if profile not in ("recipe", "batch"):
+        raise ValueError("Invalid concurrency_profile")
+    devices = options.get("sim_gpus", os.getenv("WM_SIM_GPUS"))
+    if devices is not None:
+        options["sim_gpus"] = _sim_gpus(devices)
+    if profile == "batch":
+        robotwin = options.get("env_id") == "robotwin"
+        gpu_count = len(options["sim_gpus"]) if devices is not None else 1
+        workers = min(24, 6 * gpu_count) if robotwin else 28
+        options["workers"] = overrides.get("workers", workers)
+        options["slots"] = overrides.get("slots", 24)
+        options["initial_slots"] = overrides.get("initial_slots", 8)
+    return options
+
+
+def simulator(env_id=DEFAULT_ENV, *, cuda_device=None):
+    adapter = get_sim_adapter(env_id)
+    return adapter.factory() if cuda_device is None else adapter.factory(cuda_device=cuda_device)
+
+
+def _device(options, index):
+    devices = options.get("sim_gpus")
+    return {"cuda_device": devices[index % len(devices)]} if devices else {}
 
 
 @lru_cache(maxsize=16)
-def _layouts(scenario, seeds):
-    with closing(simulator()) as env:
+def _layouts(scenario, seeds, **device):
+    with closing(simulator(**device)) as env:
         return env._call("layouts", {"scenario": scenario, "seeds": [*HOLDOUT, *seeds]})
 
 
@@ -104,19 +163,27 @@ def _preflight(options):
     count = min(options["workers"], len(groups))
     with ExitStack() as stack, ThreadPoolExecutor(count) as pool:
         if profile.env_id == DEFAULT_ENV:
-            seeds = (tuple(sorted(group)) for group in groups.values())
-            hashes = dict(zip(groups, pool.map(_layouts, groups, seeds)))
+            def layouts(item):
+                index, name = item
+                return _layouts(name, tuple(sorted(groups[name])), **_device(options, index))
+
+            hashes = dict(zip(groups, pool.map(layouts, enumerate(groups))))
         else:
             # Each thread owns one simulator until its last scenario. Join before closing.
-            envs = [stack.enter_context(closing(simulator(profile.env_id))) for _ in range(count)]
+            envs = [
+                stack.enter_context(closing(simulator(profile.env_id, **_device(options, i))))
+                for i in range(count)
+            ]
             names = list(groups)
             batches = (names[i::count] for i in range(count))
             hashes = {k: v for batch in pool.map(inspect, envs, batches) for k, v in batch.items()}
     return profile.check_layouts(jobs, hashes, history=history, unique_seeds=bool(exclude))
 
 
-def prepare(fields, *, preflight=True):
+def prepare(fields, *, preflight=True, **overrides):
     stage = fields.get("stage", "collect")
+    if overrides and (stage != "collect" or overrides.keys() - set(SCHEDULE_KEYS)):
+        raise ValueError("Invalid collection overrides")
     if stage in ("export", "report", "replay"):
         if set(fields) != {"stage", "source"} or not fields["source"]:
             raise ValueError(f"{stage} requires only a source")
@@ -166,6 +233,7 @@ def prepare(fields, *, preflight=True):
         source = Path(fields["source"])
         options["source"] = source.parent if source.name == "turns.jsonl" else source
     elif stage == "collect" and not fields.keys() - DEFAULTS.keys() - {
+        *SCHEDULE_KEYS,
         "stage",
         "jobs",
         "env_id",
@@ -175,7 +243,7 @@ def prepare(fields, *, preflight=True):
         "endpoint",
         "resume_from",
     }:
-        options = {**DEFAULTS, **fields, "stage": stage}
+        options = _collection_options(fields, overrides)
     else:
         raise ValueError("Invalid generate operation")
     for key, default in DEFAULTS.items():
@@ -185,6 +253,12 @@ def prepare(fields, *, preflight=True):
             raise ValueError(f"Invalid {key}")
         if type(default) is bool and type(options[key]) is not bool:
             raise ValueError(f"Invalid {key}")
+    if stage == "collect" and "initial_slots" not in overrides:
+        batch = options.get("concurrency_profile") == "batch"
+        if batch or "slots" in overrides:
+            options["initial_slots"] = min(options["initial_slots"], options["slots"])
+        if batch and options.get("env_id") == "robotwin":
+            options["initial_slots"] = min(options["initial_slots"], options["workers"])
     if options["initial_slots"] > options["slots"]:
         raise ValueError("Invalid slots")
     if not options.get("model"):
@@ -238,7 +312,8 @@ class CallBudget(TokenBudgetTracker):
     def __init__(self, options):
         super().__init__(options["max_total_tokens"])
         self.remaining = options["max_calls"]
-        if options.get("stage", "collect") == "collect":
+        self.collecting = options.get("stage", "collect") == "collect"
+        if self.collecting:
             self.max_unmetered_calls = min(8, max(1, self.remaining // 100))
             self.unmetered_call_penalty = 15_000
         self.allow_transport_reconnects = options.get("allow_transport_reconnects", False)
@@ -269,19 +344,32 @@ def _dump(path, data):
 
 
 def _invoke(req, *, row, checkpoint, tracker, replay):
-    try:
-        return _invoke_once(req, row=row, checkpoint=checkpoint, tracker=tracker, replay=replay)
-    except Exception as exc:
-        if (
-            replay or not tracker.allow_transport_reconnects or tracker.stopped
-            or isinstance(exc, BudgetExceededError)
-            or "flagged as potentially violating our usage policy" not in str(exc)
-        ):
-            raise
-    return _invoke_once(req, row=row, checkpoint=checkpoint, tracker=tracker, replay=False)
+    pool = getattr(checkpoint, "inner", None)
+    adaptive = isinstance(pool, InvokerPool) and pool.adaptive
+    reconnect = not replay and tracker.allow_transport_reconnects and tracker.collecting
+
+    def retryable(exc):
+        if not reconnect or tracker.stopped or isinstance(exc, BudgetExceededError):
+            return False
+        # The proxy settles the raw error before the adaptive pool wraps it.
+        if isinstance(exc, ModelUnavailable) or (adaptive and failure_signal(exc)):
+            return attempt < 2
+        return attempt == 0 and "flagged as potentially violating our usage policy" in str(exc)
+
+    for attempt in range(3):
+        try:
+            return _invoke_once(
+                req, row=row, checkpoint=checkpoint, tracker=tracker, replay=replay, retryable=retryable
+            )
+        except Exception as exc:
+            if not retryable(exc):
+                raise
+            time.sleep(2**attempt)
+            if tracker.stopped:
+                raise
 
 
-def _invoke_once(req, *, row, checkpoint, tracker, replay):
+def _invoke_once(req, *, row, checkpoint, tracker, replay, retryable=None):
     before = time.monotonic()
     entry = {"request_digest": checkpoint.request_digest(req)}
     row["calls"].append(entry)
@@ -292,7 +380,7 @@ def _invoke_once(req, *, row, checkpoint, tracker, replay):
                 raise ReplayError(f"No matching checkpoint for {row['episode_id']} turn {row['turn']}")
             tracker.record_after_call(result, is_replay=True)
         else:
-            result = BudgetedInvokerProxy(checkpoint, tracker).invoke(req)
+            result = BudgetedInvokerProxy(checkpoint, tracker, retryable=retryable).invoke(req)
     except BudgetExceededError:
         entry["blocked"] = True
         raise
@@ -619,8 +707,11 @@ def _collect(options, dest, factory):
     previous = options.get("source") if replay else options.get("resume_from")
     if previous and not (Path(previous) / "responses").is_dir():
         raise ReplayError("Missing checkpoint directory")
-    layouts = _preflight(options)
+    layouts = options.get("layouts")
+    if layouts is None or len(layouts) != len(options["jobs"]):
+        layouts = _preflight(options)
     local = threading.local()
+    worker_indices = count()
     with ExitStack() as stack:
         if replay:
             from types import SimpleNamespace
@@ -631,7 +722,10 @@ def _collect(options, dest, factory):
         settings = {
             k: v
             for k, v in options.items()
-            if k not in ("layouts", "source", "resume_from", "backend", "version", "preflight_seconds")
+            if k not in (
+                "layouts", "source", "resume_from", "backend", "version", "preflight_seconds",
+                "sim_gpus", "concurrency_profile",
+            )
         }
         manifest = {"version": version, "settings": dict(settings, stage="collect"), "backend": pool.backend}
         _dump(dest / "manifest.json", manifest)
@@ -639,7 +733,8 @@ def _collect(options, dest, factory):
         def process(item):
             index, job = item
             if not hasattr(local, "env"):
-                env = simulator(options["env_id"]) if "env_id" in options else simulator()
+                device = _device(options, next(worker_indices))
+                env = simulator(options["env_id"], **device) if "env_id" in options else simulator(**device)
                 local.env = stack.enter_context(closing(env))
             identity = request_identity(options, layouts[index], job["id"], version)
             checkpoint = PlanCheckpoint(pool, dest, Path(previous) if previous else None, identity, None)
@@ -769,8 +864,7 @@ def main(argv=None):
     parser.add_argument("--out", type=Path)
     parser.add_argument("--model")
     parser.add_argument("--effort", default="medium")
-    parser.add_argument("--slots", type=int, default=1)
-    parser.add_argument("--initial-slots", type=int, default=1)
+    add_schedule_arguments(parser)
     parser.add_argument("--max-calls", type=int, help="rethink only (default 3 per supervised turn)")
     parser.add_argument("--max-total-tokens", type=int, help="rethink only (default 900000)")
     parser.add_argument("--resume-from", type=Path)
@@ -779,6 +873,9 @@ def main(argv=None):
     parser.add_argument("--allow-models", action="store_true")
     parser.add_argument("--allow-transport-reconnects", action="store_true")
     args = parser.parse_args(argv)
+    schedule = schedule_arguments(args)
+    if args.stage != "collect" and schedule.keys() - {"slots", "initial_slots"}:
+        parser.error("Simulator scheduling overrides are for collect only")
     budget = {k: v for k, v in vars(args).items() if k in ("max_calls", "max_total_tokens") and v is not None}
     if budget and args.stage != "rethink":
         parser.error("CLI budget overrides are for rethink only")
@@ -795,7 +892,7 @@ def main(argv=None):
             parser.error("Expected a single generate collection step")
         if args.resume_from is not None:
             step["resume_from"] = args.resume_from
-        options = prepare({k: v for k, v in step.items() if k not in ("op", "id")})
+        options = prepare({k: v for k, v in step.items() if k not in ("op", "id")}, **schedule)
         if args.allow_transport_reconnects:
             options["allow_transport_reconnects"] = True
     elif args.stage == "rethink":
@@ -807,8 +904,7 @@ def main(argv=None):
                 "resume_from": args.resume_from,
                 "model": args.model or ("codex:gpt-6.3-astra" if args.preview else None),
                 "effort": args.effort,
-                "slots": args.slots,
-                "initial_slots": args.initial_slots,
+                **schedule,
                 "allow_transport_reconnects": args.allow_transport_reconnects,
             }
         )

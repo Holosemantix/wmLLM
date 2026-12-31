@@ -24,12 +24,10 @@ from wmllm.paths import current_paths, use_paths
 
 @pytest.fixture(scope="module")
 def built(tmp_path_factory):
-    # Reuse the CLI build when present. A clean checkout builds in isolation.
-    root = bank.DEFAULT_OUT
-    if not (root / bank.BANK).is_file():
-        root = tmp_path_factory.mktemp("sim_cot")
-        bank.build(root, root / bank.MANIFEST.name)
-        assert (root / bank.MANIFEST.name).read_bytes() == bank.MANIFEST.read_bytes()
+    # Never probe or link a running production collection.
+    root = tmp_path_factory.mktemp("sim_cot")
+    bank.build(root, root / bank.MANIFEST.name)
+    assert (root / bank.MANIFEST.name).read_bytes() == bank.MANIFEST.read_bytes()
     manifest = json.loads(bank.MANIFEST.read_bytes())
     assert file_sha256(root / bank.BANK) == manifest["sha256"]
     return root, manifest, list(iter_jsonl(root / bank.BANK))
@@ -86,6 +84,29 @@ def test_all_cards_and_recipes(built):
     for env, counts in manifest["matrix"].items():
         assert list(counts) == bank.TASKS + bank.MECHANISMS
         assert all(matrix[env][k] == v for k, v in counts.items())
+
+
+@pytest.mark.parametrize("index,workers", [(0, 28), (1, 28), (2, 28), (3, 18)])
+def test_batch_schedule_cli(built, monkeypatch, tmp_path, index, workers):
+    root, manifest, _ = built
+    shard = manifest["shards"][index]
+    recipe = root / shard["recipe"]
+    captured = {}
+    monkeypatch.setattr(generate, "_preflight", lambda options: ["a" * 64] * len(options["jobs"]))
+    monkeypatch.setattr(generate, "execute", lambda options, *a, **kw: captured.update(options))
+    monkeypatch.setenv("WM_SIM_GPUS", "7")
+    args = ["collect", "--recipe", str(recipe), "--out", str(tmp_path), "--concurrency-profile", "batch"]
+    generate.main(args + ["--sim-gpus", "0,1,7"])
+    assert captured["env_id"] == shard["env_id"]
+    assert captured["sim_gpus"] == ["0", "1", "7"]
+    assert (captured["workers"], captured["slots"], captured["initial_slots"]) == (workers, 24, 8)
+    if shard["env_id"] == "robotwin":
+        generate.main(args)
+        assert captured["sim_gpus"] == ["7"]
+        assert (captured["workers"], captured["slots"], captured["initial_slots"]) == (6, 24, 6)
+    generate.main(args + ["--workers", "5", "--slots", "4", "--initial-slots", "3"])
+    assert (captured["workers"], captured["slots"], captured["initial_slots"]) == (5, 4, 3)
+    assert file_sha256(recipe) == shard["sha256"]
 
 
 def test_fineart_pairs_and_holdouts(built):
@@ -327,6 +348,46 @@ def test_stale_run_is_not_skipped(production):
     (dest / "manifest.json").write_text('{"settings":{"env_id":"libero"}}')
     with pytest.raises(ValueError, match="Run settings mismatch"):
         runner.run(root)
+
+
+def test_production_batch_resume_and_business_settings(production, monkeypatch):
+    import sys
+
+    root, shards = production
+    for shard in shards[:3]:
+        dest = root / "runs" / shard["id"]
+        write_summary(dest, shard["count"])
+        step = json.loads((root / shard["recipe"]).read_bytes())["steps"][0]
+        (dest / "manifest.json").write_text(json.dumps({"settings": step}))
+    shard = shards[3]
+    dest = root / "runs" / shard["id"]
+    (dest / "responses").mkdir(parents=True)
+    step = json.loads((root / shard["recipe"]).read_bytes())["steps"][0]
+    settings = {k: v for k, v in step.items() if k not in ("id", "op")}
+    (dest / "manifest.json").write_text(json.dumps({"settings": settings}))
+    flags = ["--concurrency-profile", "batch", "--sim-gpus", "0,1,7",
+             "--workers", "18", "--slots", "24", "--initial-slots", "8"]
+
+    def launch(command, **kwargs):
+        for flag, value in zip(flags[::2], flags[1::2], strict=True):
+            assert command[command.index(flag) + 1] == value
+        assert (Path(command[command.index("--resume-from") + 1]) / "responses").is_dir()
+        write_summary(dest, shard["count"])
+        settings.update(workers=18, slots=24, initial_slots=8)
+        (dest / "manifest.json").write_text(json.dumps({"settings": settings}))
+        return SimpleNamespace(poll=lambda: 0, returncode=0)
+
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    monkeypatch.setattr(sys, "argv", ["runner", "--out", str(root), "--max-shards", "1", *flags])
+    runner.main()
+    state = runner.run(root, max_shards=0)
+    assert list(state["completed_shards"]) == [s["id"] for s in shards[:4]]
+    for key, value in (("jobs", settings["jobs"][::-1]), ("model", "other"),
+                       ("effort", "low"), ("env_id", "libero")):
+        altered = {**settings, key: value}
+        (dest / "manifest.json").write_text(json.dumps({"settings": altered}))
+        with pytest.raises(ValueError, match="Run settings mismatch"):
+            runner.run(root, max_shards=0)
 
 
 @pytest.mark.parametrize(

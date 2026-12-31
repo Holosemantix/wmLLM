@@ -103,6 +103,7 @@ class TokenBudgetTracker:
         self.weighted_credits = 0.0
         self.calls = 0
         self.unmetered_calls = 0
+        self.retryable_failures = 0
         self.unmetered_penalty_tokens = 0
         self.max_unmetered_calls = 1
         self.unmetered_call_penalty = 0
@@ -272,7 +273,7 @@ class TokenBudgetTracker:
         self.release_in_flight(res_tok, res_w)
 
     def record_failed_call(
-        self, reason: str, *, raise_budget_if_active: bool = False
+        self, reason: str, *, raise_budget_if_active: bool = False, retryable: bool = False
     ) -> None:
         should_raise = False
         raise_msg = ""
@@ -280,11 +281,15 @@ class TokenBudgetTracker:
             self.calls += 1
             self.live_calls += 1
             self.unmetered_calls += 1
+            # Every dispatch consumes its call and token allowance. Only terminal
+            # failures count toward the separate unmetered-call circuit breaker.
+            if retryable:
+                self.retryable_failures += 1
             self.unmetered_penalty_tokens += self.unmetered_call_penalty
             committed = self.live_total_tokens + self.in_flight_tokens + self.unmetered_penalty_tokens
             if self.has_active_budget and (
                 raise_budget_if_active
-                or self.unmetered_calls >= self.max_unmetered_calls
+                or self.unmetered_calls - self.retryable_failures >= self.max_unmetered_calls
                 or (self.max_total_tokens is not None and committed >= self.max_total_tokens)
             ):
                 self.stopped = True
@@ -376,9 +381,10 @@ class TokenBudgetTracker:
 class BudgetedInvokerProxy:
     """Wrap a `ModelInvoker` (including `AutoEscalateInvoker` sub-legs) with `TokenBudgetTracker` checks."""
 
-    def __init__(self, inner: Any, tracker: TokenBudgetTracker) -> None:
+    def __init__(self, inner: Any, tracker: TokenBudgetTracker, *, retryable=None) -> None:
         self._inner = inner
         self._tracker = tracker
+        self._retryable = retryable
 
     @property
     def backend(self) -> str:
@@ -445,6 +451,7 @@ class BudgetedInvokerProxy:
                     tracker.record_failed_call(
                         f"{reason}_with_active_budget: {utf8_safe_text(str(exc))}",
                         raise_budget_if_active=invalid,
+                        retryable=not invalid and self._retryable is not None and self._retryable(exc),
                     )
                 raise
             replay = bool(getattr(inner, "last_call_was_replay", False))

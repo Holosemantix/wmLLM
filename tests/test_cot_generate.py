@@ -225,6 +225,35 @@ def test_sim_camera_axes_and_pose_origins_in_both_prompts():
                 assert text and text in system
 
 
+@pytest.mark.parametrize("env_id", ["trossen_bimanual", "libero", "inspatio_mujoco", "robotwin"])
+def test_simulator_device_is_child_only(monkeypatch, env_id):
+    import os
+    import sys
+
+    monkeypatch.setenv("MUJOCO_PY_EXECUTABLE", sys.executable)
+    monkeypatch.setenv("ROBOTWIN_PY_EXECUTABLE", sys.executable)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    monkeypatch.setenv("MUJOCO_EGL_DEVICE_ID", "0")
+    adapter = generate.get_sim_adapter(env_id)
+    # The real RPC backends only spawn a subprocess on their first RPC.
+    first = adapter.factory(cuda_device="7")
+    second = adapter.factory(cuda_device="1")
+    default = adapter.factory()
+    for backend, device in ((first, "7"), (second, "1"), (default, "0")):
+        assert backend._proc is None
+        assert backend.env["CUDA_VISIBLE_DEVICES"] == device
+        assert backend.env["MUJOCO_EGL_DEVICE_ID"] == ("0" if env_id == "robotwin" else device)
+    assert os.environ["CUDA_VISIBLE_DEVICES"] == os.environ["MUJOCO_EGL_DEVICE_ID"] == "0"
+
+
+@pytest.mark.parametrize("devices", ["", "0,", "-1", "1.0", "0,,7", "0, 1", "1,01", "all"])
+def test_invalid_sim_gpus(devices):
+    with pytest.raises(SystemExit):
+        generate.main(["collect", "--sim-gpus", devices, "--preview"])
+    with pytest.raises(ValueError, match="sim_gpus"):
+        generate.prepare({"sim_gpus": devices}, preflight=False)
+
+
 @pytest.mark.parametrize("workers", [1, 4, 8])
 def test_preflight_reuses_workers_and_chunks_layouts(monkeypatch, workers):
     from wmllm.dataset.cot.problem_bank import ALOHA
@@ -256,7 +285,7 @@ def test_preflight_reuses_workers_and_chunks_layouts(monkeypatch, workers):
     for i in range(5):
         calls = [seeds for env in envs for name, seeds in env.calls if name == str(i)]
         assert list(map(len, calls)) == [4, 4, 1]
-        assert sum(calls, []) == list(range(10 * i, 10 * i + 9))
+        assert [seed for chunk in calls for seed in chunk] == list(range(10 * i, 10 * i + 9))
 
 
 @pytest.mark.parametrize("fail_at", ["create", "layouts"])
@@ -271,7 +300,7 @@ def test_preflight_closes_pool_on_failure(monkeypatch, fail_at):
     monkeypatch.setattr(generate, "simulator", Mock(side_effect=[env, second]))
     jobs = [{"scenario": str(i), "task_id": i, "seed": 1} for i in range(2)]
     with pytest.raises(RuntimeError, match=fail_at):
-        generate._preflight(dict(env_id="libero", workers=2, jobs=jobs))
+        generate._preflight({"env_id": "libero", "workers": 2, "jobs": jobs})
     env.close.assert_called_once_with()
     if fail_at == "layouts":
         second.close.assert_called_once_with()
@@ -960,6 +989,56 @@ def test_collect_unmetered_retry_only_once():
     assert tracker.unmetered_penalty_tokens == 30000 and tracker.live_total_tokens == 0
 
 
+@pytest.mark.parametrize("failures,reconnect", [(2, True), (3, True), (1, False)])
+def test_adaptive_transport_retry_accounting(monkeypatch, tmp_path, failures, reconnect):
+    from unittest.mock import Mock
+
+    req, _, _ = build_request("Release", _observation(), [], mode="fast", limit=16, effort="medium")
+    tracker = generate.CallBudget(
+        {"max_calls": 28, "max_total_tokens": 100000, "allow_transport_reconnects": reconnect}
+    )
+    delays = []
+    monkeypatch.setattr(generate.time, "sleep", delays.append)
+    result = InvokeResult(text="", usage=TokenUsage(input_tokens=9, output_tokens=1))
+    errors = [TimeoutError("timeout"), ConnectionError("reset"), RuntimeError("HTTP 503")]
+    invoke = Mock(side_effect=[*errors[:failures], result])
+    client = SimpleNamespace(backend="local", mode="single_call", invoke=invoke)
+    pool = generate.InvokerPool(client, lambda: client, slots=24, initial_slots=8, gap=0)
+    checkpoint = generate.PlanCheckpoint(pool, tmp_path, None, (), None)
+    row = {"calls": []}
+    args = {"row": row, "checkpoint": checkpoint, "tracker": tracker, "replay": False}
+    if failures == 2:
+        assert generate._invoke(req, **args) is result
+        assert tracker.live_total_tokens == 10 and not tracker.stopped
+    else:
+        with pytest.raises(generate.ModelUnavailable):
+            generate._invoke(req, **args)
+        assert tracker.live_total_tokens == 0 and tracker.stopped
+    assert delays == ([1, 2] if reconnect else [])
+    assert pool.stats()["class_decreases"]
+    assert tracker.remaining == 28 - invoke.call_count
+    assert len(row["calls"]) == tracker.live_calls == invoke.call_count == 1 + len(delays)
+    assert tracker.unmetered_calls == failures
+    assert tracker.unmetered_penalty_tokens == 15000 * failures
+    assert tracker.in_flight_tokens == tracker.in_flight_weighted_credits == 0
+
+
+def test_retry_respects_token_limit(monkeypatch):
+    from unittest.mock import Mock
+
+    req, _, _ = build_request("Release", _observation(), [], mode="fast", limit=16, effort="medium")
+    tracker = generate.CallBudget(
+        {"max_calls": 300, "max_total_tokens": 15000, "allow_transport_reconnects": True}
+    )
+    invoke = Mock(side_effect=generate.ModelUnavailable("HTTP 429"))
+    checkpoint = SimpleNamespace(request_digest=lambda _: "digest", invoke=invoke)
+    monkeypatch.setattr(generate.time, "sleep", lambda _: pytest.fail("retry after budget stop"))
+    with pytest.raises(generate.ModelUnavailable):
+        generate._invoke(req, row={"calls": []}, checkpoint=checkpoint, tracker=tracker, replay=False)
+    assert tracker.stopped and tracker.remaining == 299 and tracker.in_flight_tokens == 0
+    assert tracker.live_calls == tracker.unmetered_calls == invoke.call_count == 1
+
+
 def test_collect_unmetered_caps():
     req, _, _ = build_request("Release", _observation(), [], mode="fast", limit=16, effort="medium")
     for calls, tokens, limit in [(99, 99999, 1), (200, 99999, 2), (1000, 999999, 8), (300, 15000, 1)]:
@@ -1209,6 +1288,85 @@ def test_collect_cli_resume_from(tmp_path, monkeypatch):
     prepare.assert_called_once_with({"resume_from": tmp_path / "interrupted"})
     generate.main(args)
     prepare.assert_called_with({"resume_from": "previous"})
+
+
+def test_robotwin_batch_resume_reuses_all_responses(tmp_path, monkeypatch):
+    import threading
+    from collections import Counter
+    from unittest.mock import Mock
+
+    from wmllm.dataset.cot.audit import generate as audit
+    from wmllm.dataset.cot.problem_bank import ALOHA, MODEL
+    from wmllm.dataset.cot.sim_adapters import robotwin_holdout
+
+    monkeypatch.delenv("WM_SIM_GPUS", raising=False)
+    scenarios = sorted({name for name, _ in robotwin_holdout()[0]})[:18]
+    jobs = [
+        {"scenario": name, "seed": 63001 + i, "start": "autonomous", "request_mode": "action"}
+        for i, name in enumerate(scenarios)
+    ]
+    step = dict(op="generate", model=MODEL, env_id="robotwin", jobs=jobs,
+                workers=1, slots=1, initial_slots=1, **ALOHA)
+    recipe = tmp_path / "recipe.json"
+    recipe.write_text(json.dumps({"steps": [step]}))
+    devices = []
+    barrier = threading.Barrier(18, timeout=10)
+
+    def simulator(env_id, *, cuda_device=None):
+        assert env_id == "robotwin"
+        devices.append(cuda_device)
+
+        def layouts(method, params):
+            assert method == "layouts"
+            return {str(seed): f"{seed:064x}" for seed in params["seeds"]}
+
+        return SimpleNamespace(_call=layouts, close=lambda: None)
+
+    def episode(env, options, job, layout, checkpoint, tracker):
+        if options["workers"] == 18:
+            barrier.wait()
+        profile = generate.adapter_for(options)
+        obs = dict(_observation(), frames={camera: "ZmFrZQ==" for camera in profile.cameras})
+        req, _, _ = build_request("Release", obs, [], mode="action", limit=16, effort="medium", profile=profile)
+        row = {"identity": checkpoint.identity, "calls": []}
+        generate._invoke(req, row=row, checkpoint=checkpoint, tracker=tracker, replay=False)
+        return [row]
+
+    data = {"think": REASON, "action_json": BODY}
+    invoke = Mock(return_value=InvokeResult(
+        text=compact(data), data=data, usage=TokenUsage(input_tokens=9, output_tokens=1)
+    ))
+    client = SimpleNamespace(backend="local", mode="single_call", invoke=invoke)
+    preflight = Mock(wraps=generate._preflight)
+    monkeypatch.setattr(generate, "_preflight", preflight)
+    monkeypatch.setattr(generate, "simulator", simulator)
+    monkeypatch.setattr(generate, "_episode", episode)
+    monkeypatch.setattr(generate, "create_invoker", lambda *a, **kw: client)
+    monkeypatch.setattr(audit, "export", lambda *a, **kw: None)
+    original, resumed = tmp_path / "serial", tmp_path / "batch"
+    args = ["collect", "--recipe", str(recipe), "--allow-models", "--out"]
+    generate.main([*args, str(original)])
+    assert preflight.call_count == 1 and devices == [None, None]
+    assert invoke.call_count == 18
+    devices.clear()
+    invoke.side_effect = lambda _: pytest.fail("cache miss")
+    generate.main([*args, str(resumed), "--concurrency-profile", "batch", "--sim-gpus", "0,1,7",
+                   "--resume-from", str(original)])
+    assert preflight.call_count == 2
+    assert devices[:18] == ["0", "1", "7"] * 6
+    assert Counter(devices[18:]) == {"0": 6, "1": 6, "7": 6}
+    settings = json.loads((resumed / "manifest.json").read_bytes())["settings"]
+    assert (settings["workers"], settings["slots"], settings["initial_slots"]) == (18, 24, 8)
+    assert "sim_gpus" not in settings and "concurrency_profile" not in settings
+    old = list(generate.iter_jsonl(original / "turns.jsonl"))
+    new = list(generate.iter_jsonl(resumed / "turns.jsonl"))
+    assert len(old) == len(new) == len(list((resumed / "responses").glob("*.json"))) == 18
+    for a, b in zip(old, new, strict=True):
+        assert a["identity"] == b["identity"]
+        assert a["calls"][0]["request_digest"] == b["calls"][0]["request_digest"]
+        assert b["calls"][0]["replayed"]
+    assert new[-1]["batch"]["live_calls"] == 0 and new[-1]["batch"]["replayed_calls"] == 18
+    assert json.loads((resumed / "progress.json").read_bytes())["live_tokens"] == 0
 
 
 def test_yaml_preview_and_manifest_versions(tmp_path, monkeypatch, capsys):

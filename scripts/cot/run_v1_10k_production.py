@@ -90,7 +90,7 @@ def save(root, state):
     tmp.replace(root / "production_status.json")
 
 
-def collect(root, shard, state, threshold):
+def collect(root, shard, state, threshold, **schedule):
     dest = root / "runs" / shard["id"]
     dest.parent.mkdir(exist_ok=True)
     command = [
@@ -105,6 +105,10 @@ def collect(root, shard, state, threshold):
         "--allow-models",
         "--allow-transport-reconnects",
     ]
+    for key, value in schedule.items():
+        if key == "sim_gpus" and not isinstance(value, str):
+            value = ",".join(map(str, value))
+        command.extend(["--" + key.replace("_", "-"), str(value)])
     # generate.execute requires a fresh destination. Preserve interrupted
     # attempts even if a second interruption happens during preflight.
     previous = root / "attempts" / shard["id"]
@@ -168,7 +172,9 @@ def record_completed(state, name, result):
         state["used_percent"] = used
 
 
-def run(root, max_shards=None, stop_at_used_percent=85):
+def run(root, max_shards=None, stop_at_used_percent=85, **schedule):
+    if schedule.keys() - set(generate.SCHEDULE_KEYS):
+        raise ValueError("Invalid collection overrides")
     if (
         max_shards is not None and max_shards < 0
     ) or not 0 < stop_at_used_percent <= 100:
@@ -200,7 +206,7 @@ def run(root, max_shards=None, stop_at_used_percent=85):
             if any(
                 settings.get(k) != v
                 for k, v in expected.items()
-                if k not in ("id", "op")
+                if k not in ("id", "op", *generate.SCHEDULE_KEYS)
             ):
                 raise ValueError(f"Run settings mismatch: {shard['id']}")
         result = completed(dest, shard)
@@ -220,7 +226,7 @@ def run(root, max_shards=None, stop_at_used_percent=85):
         state.update(current_shard=name, progress={})
         save(root, state)
         try:
-            collect(root, shard, state, stop_at_used_percent)
+            collect(root, shard, state, stop_at_used_percent, **schedule)
             if state["stop_reason"]:
                 break
             result = completed(root / "runs" / name, shard)
@@ -247,10 +253,11 @@ def main():
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--max-shards", type=int)
     parser.add_argument("--stop-at-used-percent", type=float, default=85)
+    generate.add_schedule_arguments(parser)
     args = parser.parse_args()
     with (args.out / ".production.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        state = run(args.out, args.max_shards, args.stop_at_used_percent)
+        state = run(args.out, args.max_shards, args.stop_at_used_percent, **generate.schedule_arguments(args))
     print(json.dumps(state, ensure_ascii=False))
 
 

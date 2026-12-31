@@ -28,6 +28,25 @@ def timed_out(exc):
     )
 
 
+def failure_signal(exc):
+    """Classify transport errors before both budget settlement and pool adjustment."""
+    if not isinstance(exc, (RuntimeError, ConnectionError, TimeoutError)):
+        return None
+    if re.search(r"\b429\b|rate[ _-]?limit|too many requests", str(exc), re.IGNORECASE):
+        return "throttled"
+    if (
+        isinstance(exc, ConnectionError)
+        or timed_out(exc)
+        or re.search(
+            r"HTTP (?:transport error|50[234])\b|\breconnecting\b|connection reset",
+            str(exc),
+            re.IGNORECASE,
+        )
+    ):
+        return "transient"
+    return None
+
+
 class InvokerPool:
     """One lease per live call. Replay and queued work use no budget reservations."""
 
@@ -198,23 +217,8 @@ class InvokerPool:
             self.stop(exc)
             raise
         except (RuntimeError, ConnectionError, TimeoutError) as exc:
-            if re.search(
-                r"\b429\b|rate[ _-]?limit|too many requests", str(exc), re.IGNORECASE
-            ):
-                signal = "throttled"
-            elif (
-                isinstance(exc, ConnectionError)
-                or timed_out(exc)
-                or re.search(
-                    r"HTTP (?:transport error|50[234])\b|\breconnecting\b|connection reset",
-                    str(exc),
-                    re.IGNORECASE,
-                )
-            ):
-                signal = "transient"
-            else:
-                raise
-            if not self.adaptive:
+            signal = failure_signal(exc)
+            if not signal or not self.adaptive:
                 raise
             raise ModelUnavailable(str(exc)) from exc
         finally:

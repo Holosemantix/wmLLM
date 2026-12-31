@@ -152,9 +152,15 @@ class SimEnvAdapter:
 
         return discover_mujoco_python()
 
-    def factory(self):
+    def factory(self, *, cuda_device: str | None = None):
         from wmllm.env import create_env
 
+        extra_env = {}
+        if cuda_device is not None:
+            extra_env["CUDA_VISIBLE_DEVICES"] = str(cuda_device)
+            if self.backend != "robotwin":
+                # EGL enumerates physical devices independently of the CUDA mask.
+                extra_env["MUJOCO_EGL_DEVICE_ID"] = str(cuda_device)
         if self.backend == "inspatio":
             # The evaluation backend fixes the module and dev scene in its constructor.
             from wmllm.env.rpc.client import SubprocessRpcEnvBackend
@@ -163,10 +169,13 @@ class SimEnvAdapter:
             py = self.python_executable
             env = mujoco_environment(py)
             env.update(WM_RUNTIME=str(current_paths().runtime), PYTHONPATH=env["WM_ROOT"])
+            env.update(extra_env)
             return SubprocessRpcEnvBackend(
                 [py, "-m", self.worker_module], cwd=env["WM_ROOT"], env=env, timeout_s=180
             )
         kwargs = {"python_executable": self.python_executable} if self.backend == "libero" else {}
+        if extra_env:
+            kwargs["extra_env"] = extra_env
         return create_env(self.backend, worker_module=self.worker_module, timeout_s=180, **kwargs)
 
     @property
