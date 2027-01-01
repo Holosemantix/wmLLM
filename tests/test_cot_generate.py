@@ -2372,3 +2372,145 @@ def test_early_v2_audit_still_binds_the_observation(tmp_path):
     assert _matches_request(checkpoint, request, digest, VERSION, profile)
     changed = replace(request, messages=[system, developer, dict(user, content="Different")])
     assert not _matches_request(checkpoint, changed, digest, VERSION, profile)
+
+
+def test_visual_rethink_export_and_recovery_preview(tmp_path, monkeypatch, capsys):
+    import base64
+
+    from wmllm.dataset.cot.audit import generate as audit
+    from wmllm.dataset.cot.core.codec import iter_jsonl
+    from wmllm.dataset.cot.validation.generate import (
+        build_rethink_request,
+        rethink_inputs,
+        revision_identity,
+    )
+
+    rows = []
+    for i in range(1, 4):
+        obs = _observation()
+        obs["frames"] = {
+            name: base64.b64encode(b"\xff\xd8" + f"{name}-{i}".encode() + b"\xff\xd9").decode()
+            for name, _ in reversed(CAMERAS)
+        }
+        step = {"action": {"left_gripper": {"width": i}}, "advanced": True}
+        rows.append(
+            {
+                "episode_id": "a",
+                "turn": i,
+                "layout_hash": "A",
+                "start": "autonomous",
+                "scenario": "dual_bin_sort",
+                "instruction": "Release",
+                "injected_fault": False,
+                "supervision": {"loss": i != 2},
+                "eligibility": {"accepted": True},
+                "observation": obs,
+                "request_mode": "action",
+                "include_subtask": True,
+                "max_steps_per_turn": 16,
+                "feedback_in": {},
+                "messages": [{"content": ""}],
+                "execution": {
+                    "step_records": [step],
+                    "feedback": OK,
+                    "measured_outcomes": [{}],
+                },
+                "teacher_reply": {"raw_text": THINK + BODY, "subtask": "Release"},
+            }
+        )
+    rows[1]["teacher_reply"] = None
+    rows[1]["execution"]["feedback"] = dict(OK, status="partial", planned_steps=2, skipped_steps=1)
+    rows[1]["execution"]["step_records"].append({"action": {"left_arm": {"z": 19}}, "advanced": False})
+    rows[2]["feedback_in"] = rows[1]["execution"]["feedback"]
+    rows[2]["teacher_reply"]["raw_text"] = THINK.replace("The left", "The stalled left") + BODY
+    monkeypatch.setattr(audit, "_projection", lambda *args: (rows, None))
+    monkeypatch.setattr(audit, "_report", lambda *args: args[-1])
+    monkeypatch.setattr(audit, "_view", lambda row: {})
+    summary = audit.export(tmp_path, tmp_path)
+    assert summary["single_turn_chunk"] == 2 and summary["multiturn_by_turns"] == {
+        "2": 1,
+        "3": 0,
+    }
+    assert summary["multiturn_error_diagnosis_turns"] == 1
+    folder = tmp_path / "candidates"
+    (only,) = iter_jsonl(folder / "sft_cot_multiturn.jsonl")
+    assert only["visual_turns"] == [2, 3] and only["messages"][2]["loss"] is False
+    assert all((folder / name).is_file() for name in only["images"])
+    assert (folder / only["images"][0]).read_bytes() == base64.b64decode(
+        rows[1]["observation"]["frames"][CAMERAS[0][0]]
+    )
+    assert len(only["images"]) == 8
+    from wmllm.dataset.chat_files import iter_chat_file_records
+
+    path = folder / "sft_cot_multiturn.jsonl"
+    (loaded,) = iter_chat_file_records([(str(path), 0)], None)
+    assert loaded["messages"] == only["messages"]
+    assert all(Path(frame["path"]).is_file() for frame in loaded["images"])
+    args = {"visual_history": True, "rethink_scope": "recovery"}
+    ((target, inputs),) = rethink_inputs(rows, **args)
+    req = build_rethink_request(**inputs, effort="medium")
+    user = req.messages[-1]["content"]
+    assert len(req.frames) == user.count("<image>") == 8
+    assert f"[prior_t2:{CAMERAS[0][0]}]<image>" in user and f"[current:{CAMERAS[0][0]}]<image>" in user
+    assert '"width":2}' in user and '"z":19' not in user and "SECRET" not in user
+    assert req.frames[0].image_base64 == rows[1]["observation"]["frames"][CAMERAS[0][0]]
+    assert BODY in user and "<think>" not in user
+    settings = dict(model="local", effort="medium", **args)
+    key = revision_identity(settings, target, inputs["prior_views"])
+    assert key != revision_identity(dict(settings, visual_history=False), target)
+    inputs["prior_views"][0]["frames"][CAMERAS[0][0]] = "ZmFrZQ=="
+    assert key != revision_identity(settings, target, inputs["prior_views"])
+    monkeypatch.setattr(audit, "revision_source", lambda source: ({}, rows))
+    generate.main(
+        [
+            "rethink",
+            "--source",
+            str(tmp_path),
+            "--visual-history",
+            "--rethink-scope",
+            "recovery",
+            "--preview",
+        ]
+    )
+    assert json.loads(capsys.readouterr().out) == {
+        "stage": "rethink",
+        "turns": 3,
+        "pending_turns": 1,
+        "unchanged": 1,
+        "rejected": 1,
+        "images": 8,
+        "live_calls": 0,
+    }
+
+    # Replay a local fixture through the actual checkpoint and scoped verifier.
+    # The untouched supervised turn must retain its original reasoning.
+    revision = tmp_path / "revision"
+    revision.mkdir()
+    for i, row in enumerate(rows):
+        _, slow, fast = build_request(
+            row["instruction"], row["observation"], rows[:i], mode="action", limit=16, effort="medium"
+        )
+        row.update(messages=slow, fast_messages=fast, reasoning_version="natural_v2")
+    original = rows[0]["teacher_reply"]["raw_text"]
+    fixed = target["teacher_reply"]["raw_text"].partition("</think>\n\n")[2]
+    answer = {"think": REASON.replace("The left", "The stalled left")}
+
+    def local_result(request):
+        assert request == req
+        return InvokeResult(
+            text=compact(answer), data=answer, usage=TokenUsage(input_tokens=30, output_tokens=20)
+        )
+
+    client = SimpleNamespace(mode="single_call", backend="local", invoke=local_result)
+    monkeypatch.setattr(audit, "revision_source", lambda source: ({"source": str(tmp_path)}, rows))
+    options = generate.prepare(
+        {"stage": "rethink", "source": tmp_path, "model": "codex:gpt-6.3-astra", **args}
+    )
+    generate._rethink(options, revision, lambda *a, **kw: client)
+    verified = audit.verify_reasoning_revisions(revision)
+    assert verified[0]["teacher_reply"]["raw_text"] == original and "quality_before" not in verified[0]
+    assert (
+        verified[2]["teacher_reply"]["raw_text"] == f"<think>\n{answer['think'].strip()}\n</think>\n\n{fixed}"
+    )
+    assert verified[2]["fixed_control_match"] is True
+    assert verified[2]["matching_images"] == verified[2]["requested_images"] == 8

@@ -131,7 +131,7 @@ def _natural_decision(request, invoke, attempts, **settings):
         try:
             teacher = natural_reply(
                 result.data,
-                has_history="\nExecuted prefix (oldest first)\n" in user,
+                has_history="\nExecuted prefix (oldest first)\n" in user or "[prior_t" in user,
                 has_feedback="\nFeedback: " in user,
                 **settings,
             )

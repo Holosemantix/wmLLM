@@ -9,8 +9,8 @@ from pathlib import Path
 from typing import Any
 
 from .honey_vqa import _resolve_images
-from .split_files import split_files, stream_rows
 from .registry import BaseDatasetSource, register_dataset_class
+from .split_files import split_files, stream_rows
 
 
 def _read_jsonl(shards, start, limit):
@@ -36,6 +36,12 @@ def iter_chat_file_records(
     def _all_rows() -> Iterator[dict[str, Any]]:
         for filename, _ in shards:
             p = Path(filename)
+            if p.suffix.lower() == ".jsonl":
+                # Arrow can coerce messages with optional per-turn loss to
+                # JSON strings. Use the same lossless reader as seek/resume.
+                for _, row in _read_jsonl([(filename, 0)], 0, None):
+                    yield row
+                continue
             for row in stream_rows(p):
                 yield {
                     "messages": row["messages"],

@@ -1759,3 +1759,18 @@ def test_wm_fast_cards(sample_payload, key, anchor, source, kind, count):
         assert [m["content"] for m in messages[2::2]] == [t["answer"] for t in turns]
         assert [m.get("loss", True) for m in messages[2::2]] == [t["loss"] for t in turns]
         assert live_frames == frames
+
+
+def test_visual_dialogue_is_an_output_dimension(workbook):
+    from scripts.reports.sync_team import bank_cells
+
+    post, sim = workbook[1][1], workbook[2][1]
+    for ref in ("E4", "E5"):
+        assert "单轮子任务块" in post[ref] and "因果安全的 2~3 轮视觉对话" in post[ref]
+    assert "单轮集中 73 轮 · 多轮带图 36 轮" in sim["AD5"]
+    assert "Pilot 单轮集中 12 轮 · 多轮带图 7 轮" in sim["AD6"]
+    assert "单轮集中 309 轮 · 多轮带图 202 轮" in sim["AD7"]
+    plan = bank_cells()
+    for row in range(8, 13):
+        ref = f"AD{row}"
+        assert sim[ref] == plan[ref] and "单轮集中 + 2~3轮视觉闭环双视图" in sim[ref]

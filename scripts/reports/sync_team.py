@@ -409,7 +409,7 @@ def bank_cells():
             )
         projected[f"AC{row}"] = f"预计 ~{round(total * 0.4):,} 条 / {total:,} 题"
         projected[f"AD{row}"] = "首轮请求" + "".join(
-            f"\n{mode} {modes[mode]:,}" for mode in MODES if modes[mode])
+            f"\n{mode} {modes[mode]:,}" for mode in MODES if modes[mode]) + "\n单轮集中 + 2~3轮视觉闭环双视图"
         projected[f"AF{row}"] = f"{len(shards)} 片 · 待实测\n周额度达 85% 暂停"
     return projected
 
@@ -806,8 +806,8 @@ def export(docs=DOCS, check=False):
     notebook = {"cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}
     notes = {
         SOURCE: "按文件字节数计算下载进度。",
-        POST: "[事后打标](../assets/data/cot_posthoc_pilot.html)　·　[早期演示](../assets/data/fineart_cot_demo.html)　·　演示不计入正式产出。",
-        SIM: "具身慢思考合成总数据分布规划表。历史按合格轨迹、V1.0 按题卡统计。空间与操作（E:S）、试探标定与纠错（T:AB）各计一次。\n\n[V1.0 排产矩阵](../cot.html#sim-v1-plan)　·　[轨迹生成](../assets/data/cot_generate_pilot.html)　·　[Batch 2 实测](../cot.html#batch2)　·　[额度总账](../cot.html#ledger)　·　[环境接入](../cot.html#sim-matrix)　·　冒烟仅验证接入，规划与试产不计入正式产出。",
+        POST: "SFT 支持单轮子任务块与因果安全的 2~3 轮视觉多轮对话。\n\n[事后打标](../assets/data/cot_posthoc_pilot.html)　·　[早期演示](../assets/data/fineart_cot_demo.html)　·　演示不计入正式产出。",
+        SIM: "具身慢思考合成总数据分布规划表。单轮集中与 2~3 轮分层视觉闭环共用监督目标，双视图不重复计产。历史按合格轨迹、V1.0 按题卡统计。空间与操作（E:S）、试探标定与纠错（T:AB）各计一次。\n\n[V1.0 排产矩阵](../cot.html#sim-v1-plan)　·　[轨迹生成](../assets/data/cot_generate_pilot.html)　·　[Batch 2 实测](../cot.html#batch2)　·　[额度总账](../cot.html#ledger)　·　[环境接入](../cot.html#sim-matrix)　·　冒烟仅验证接入，规划与试产不计入正式产出。",
         SFT: "[8 项评测与 9B 基线](../assets/experiments/baseline_9b.html#steps)　·　空白表示暂无同口径成绩。点 Iter 查历史。",
     }
     pages = {}

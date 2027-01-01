@@ -39,9 +39,9 @@ from .validation.generate import (
     VERSION,
     classify_trajectory,
     feedback_for_next_turn,
-    frame_hashes,
     manifest_version,
     request_identity,
+    rethink_frame_hashes,
     rethink_inputs,
     revision_identity,
 )
@@ -211,6 +211,8 @@ def prepare(fields, *, preflight=True, **overrides):
     if stage == "rethink":
         allowed = {
             "stage",
+            "visual_history",
+            "rethink_scope",
             "source",
             "resume_from",
             "model",
@@ -267,6 +269,10 @@ def prepare(fields, *, preflight=True, **overrides):
     if spec.inferred_mode not in (None, "single_call"):
         raise ValueError("Generation requires single_call")
     if stage == "rethink":
+        if type(options.get("visual_history", False)) is not bool or options.get(
+            "rethink_scope", "all"
+        ) not in ("all", "recovery"):
+            raise ValueError("Invalid visual history or rethink scope")
         return options
     profile = adapter_for(options)
     if "exclude_history" in options and (
@@ -592,13 +598,18 @@ def _invoker_pool(options, factory, stack):
     return pool, partial(_read_quota, first)
 
 
+def _rethink_inputs(rows, options):
+    keys = ("visual_history", "rethink_scope")
+    return rethink_inputs(rows, **{k: options[k] for k in keys if k in options})
+
+
 def _rethink(options, dest, factory):
     from .audit.generate import revision_billing, revision_source
 
     started = time.monotonic()
     source = options["source"].resolve()
     binding, rows = revision_source(source)
-    tasks = list(rethink_inputs(rows))
+    tasks = list(_rethink_inputs(rows, options))
     if not tasks:
         raise ValueError("No supervised turns to rethink")
     previous = options.get("resume_from")
@@ -628,16 +639,28 @@ def _rethink(options, dest, factory):
         def revise(item):
             row, inputs = item
             request = build_rethink_request(**inputs, effort=settings["effort"])
-            checkpoint = PlanCheckpoint(pool, dest, previous, revision_identity(settings, row), None)
+            checkpoint = PlanCheckpoint(
+                pool,
+                dest,
+                previous,
+                revision_identity(settings, row, inputs.get("prior_views", ())),
+                None,
+            )
             revision = {
                 "episode_id": row["episode_id"],
                 "turn": row["turn"],
                 "request_digest": checkpoint.request_digest(request),
                 "fixed_action_json": inputs["fixed_action_json"],
-                "image_sha256": frame_hashes(inputs["frames"], profile=inputs["profile"]),
+                "image_sha256": rethink_frame_hashes(inputs),
                 "calls": [],
             }
-            invoke = partial(_invoke, row=revision, checkpoint=checkpoint, tracker=tracker, replay=False)
+            invoke = partial(
+                _invoke,
+                row=revision,
+                checkpoint=checkpoint,
+                tracker=tracker,
+                replay=False,
+            )
             attempts = []
             reply = decide(
                 request,
@@ -684,7 +707,7 @@ def preview_rethink(options):
 
     binding, rows = revision_source(options["source"])
     count = images = 0
-    for _, inputs in rethink_inputs(rows):
+    for _, inputs in _rethink_inputs(rows, options):
         request = build_rethink_request(**inputs, effort=options["effort"])
         count += 1
         images += len(request.frames)
@@ -693,7 +716,12 @@ def preview_rethink(options):
         **binding,
         "turns": len(rows),
         "pending_turns": count,
-        "rejected": len(rows) - count,
+        "rejected": sum(not row["supervision"]["loss"] for row in rows),
+        **(
+            {"unchanged": sum(row["supervision"]["loss"] for row in rows) - count}
+            if options.get("rethink_scope") == "recovery"
+            else {}
+        ),
         "images": images,
         "live_calls": 0,
     }
@@ -865,6 +893,8 @@ def main(argv=None):
     parser.add_argument("--model")
     parser.add_argument("--effort", default="medium")
     add_schedule_arguments(parser)
+    parser.add_argument("--visual-history", action="store_true")
+    parser.add_argument("--rethink-scope", choices=("all", "recovery"), default="all")
     parser.add_argument("--max-calls", type=int, help="rethink only (default 3 per supervised turn)")
     parser.add_argument("--max-total-tokens", type=int, help="rethink only (default 900000)")
     parser.add_argument("--resume-from", type=Path)
@@ -877,8 +907,12 @@ def main(argv=None):
     if args.stage != "collect" and schedule.keys() - {"slots", "initial_slots"}:
         parser.error("Simulator scheduling overrides are for collect only")
     budget = {k: v for k, v in vars(args).items() if k in ("max_calls", "max_total_tokens") and v is not None}
+    if args.visual_history:
+        budget["visual_history"] = True
+    if args.rethink_scope != "all":
+        budget["rethink_scope"] = args.rethink_scope
     if budget and args.stage != "rethink":
-        parser.error("CLI budget overrides are for rethink only")
+        parser.error("CLI budget and visual history overrides are for rethink only")
     if args.stage == "collect":
         text = args.recipe.read_text(encoding="utf8")
         try:

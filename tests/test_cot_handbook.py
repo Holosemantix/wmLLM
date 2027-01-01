@@ -563,3 +563,17 @@ def test_batch2_recipe_and_geometry():
         (p["scenario"], seed) for p in pairs for seed in p["seeds"]
     ) == Counter((j["scenario"], j["seed"]) for j in auto)
     assert "90 局（30%）" in HTML and "50 对几何翻转" in HTML
+
+
+def test_interaction_views_are_overlapping_supervision():
+    protocol = HTML.split('<section id="protocol">')[1].split("</section>")[0]
+    for word in ("single_turn_chunk", "multiturn_rethink", "loss=False", "Executed prefix", "7,600"):
+        assert word in protocol
+    assert "--visual-history --rethink-scope recovery" in HTML
+    rows = table_rows("interaction-stats")
+    assert len(rows) == 8
+    for name, *values in rows:
+        single, two, three, total, recovery = map(int, values)
+        assert two + three == total <= single and three <= recovery <= total, name
+    assert rows[-4][1:] == ["480", "246", "80", "326", "151"]
+    assert rows[-2][1:] == ["0"] * 5

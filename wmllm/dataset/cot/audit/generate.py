@@ -24,7 +24,15 @@ from ..capabilities import (
 from ..core.budget import extract_usage_metrics
 from ..core.codec import file_sha256, iter_jsonl, sha256_hex, write_jsonl
 from ..plan_checkpoint import PlanCheckpoint, compute_weighted_credits
-from ..sft_assembly import adapt_generated, assemble_sft, posthoc_examples
+from ..sft_assembly import (
+    INTERACTION_FIELDS,
+    adapt_generated,
+    adapt_generated_multiturn,
+    assemble_multiturn_sft,
+    assemble_sft,
+    in_recovery,
+    posthoc_examples,
+)
 from ..sim_adapters import DEFAULT_ENV, adapter_for, get_sim_adapter
 from ..validation.generate import (
     CATEGORIES,
@@ -47,7 +55,6 @@ from ..validation.generate import (
     empty_receipt_claim,
     executed_prefix,
     feedback_for_next_turn,
-    frame_hashes,
     manifest_version,
     measured_outcome,
     messages,
@@ -55,6 +62,7 @@ from ..validation.generate import (
     parse_teacher_reply,
     public_request,
     request_identity,
+    rethink_frame_hashes,
     rethink_inputs,
     revision_identity,
     template_violations,
@@ -169,12 +177,25 @@ def _verify_candidate_images(source, rows, *, strict=False):
                     # Pre-tag exports retain the same messages, images and eligibility.
                     for key in TAG_FIELDS:
                         expected_sample.pop(key, None)
+                if not sample.keys() & set(INTERACTION_FIELDS):
+                    for key in INTERACTION_FIELDS:
+                        expected_sample.pop(key)
                 if sample != expected_sample:
                     raise ValueError("Candidate content differs from verified messages")
         for relative, data in frames:
             path = candidates / relative
             if not path.is_file() or path.read_bytes() != data:
                 raise ValueError("Exported image does not match the observed frame")
+
+    path = candidates / "sft_cot_multiturn.jsonl"
+    if path.exists():
+        def verify(name, data):
+            if (candidates / name).read_bytes() != data:
+                raise ValueError("Historical image differs from verified evidence")
+
+        for actual, expected in zip(iter_jsonl(path), _multiturn_views(rows, verify), strict=True):
+            if actual != expected:
+                raise ValueError("Multiturn candidate differs from verified episode")
 
 
 def _quality_flags(row):
@@ -256,13 +277,15 @@ def revision_billing(revisions):
 def _verify_revision(source, manifest, row, inputs, revision):
     settings = manifest["settings"]
     backend = SimpleNamespace(mode="single_call", backend=manifest["backend"])
-    checkpoint = PlanCheckpoint(backend, source, source, revision_identity(settings, row), None)
+    checkpoint = PlanCheckpoint(
+        backend, source, source, revision_identity(settings, row, inputs.get("prior_views", ())), None
+    )
     request = build_rethink_request(**inputs, effort=settings["effort"])
     fixed = inputs["fixed_action_json"]
     if (
         (revision["episode_id"], revision["turn"]) != (row["episode_id"], row["turn"])
         or revision["request_digest"] != checkpoint.request_digest(request)
-        or revision["image_sha256"] != frame_hashes(inputs["frames"], profile=inputs["profile"])
+        or revision["image_sha256"] != rethink_frame_hashes(inputs)
     ):
         raise ValueError("Revision identity, request digest or public images changed")
     if revision["fixed_action_json"] != fixed or revision["raw_text"].partition("</think>\n\n")[2] != fixed:
@@ -335,7 +358,13 @@ def verify_reasoning_revisions(source, manifest=None):
     revisions = list(iter_jsonl(ledger))
     if len(revisions) != manifest["supervised_turns"]:
         raise ValueError("Incomplete revision ledger")
-    for (row, inputs), rev in zip(rethink_inputs(rows), revisions, strict=True):
+    settings = manifest["settings"]
+    tasks = rethink_inputs(
+        rows,
+        visual_history=settings.get("visual_history", False),
+        rethink_scope=settings.get("rethink_scope", "all"),
+    )
+    for (row, inputs), rev in zip(tasks, revisions, strict=True):
         reply = _verify_revision(source, manifest, row, inputs, rev)
         row["quality_before"] = _quality_flags(row)
         args = (inputs["instruction"], inputs["state"], inputs["history"], inputs["feedback"])
@@ -347,14 +376,8 @@ def verify_reasoning_revisions(source, manifest=None):
             teacher_reply=reply,
             reasoning_version=REASONING_VERSION,
             fixed_control_match=reply["raw_text"].partition("</think>\n\n")[2] == inputs["fixed_action_json"],
-            matching_images=sum(
-                a == b
-                for a, b in zip(
-                    rev["image_sha256"],
-                    frame_hashes(inputs["frames"], profile=inputs["profile"]),
-                    strict=True,
-                )
-            ),
+            matching_images=len(rev["image_sha256"]),
+            requested_images=(1 + len(inputs.get("prior_views", ()))) * len(profile.cameras),
         )
     if not revisions or file_sha256(ledger) != manifest["revisions_sha256"]:
         raise ValueError("Revision ledger fingerprint mismatch")
@@ -790,23 +813,73 @@ def _view(row):
             "feedback": run.get("feedback"),
             "task_success": run.get("task_success"),
             "stop_state_hash": run.get("stop_state_hash"),
-            **({"recovery_mode": end["mode"], "final_state_hash": end["end_state_hash"]} if end else {}),
+            **(
+                {
+                    "recovery_mode": end["mode"],
+                    "final_state_hash": end["end_state_hash"],
+                }
+                if end
+                else {}
+            ),
             "state_after": steps[-1]["after_state"] if steps else None,
         },
-        "provenance": {"pre_state_mode": "forward", "injected_fault": row["injected_fault"]},
+        "provenance": {
+            "pre_state_mode": "forward",
+            "injected_fault": row["injected_fault"],
+        },
         "loss": row["supervision"]["loss"],
     }
 
 
-def _candidate(row, images, *, fast):
-    sample = assemble_sft(adapt_generated(row, images), think_mode="fast" if fast else "cot")
-    # Preserve the historical flat candidate schema and verified eligibility provenance.
+def _flat(sample, row):
     metadata = sample.pop("metadata")
+    fields = {k: metadata.pop(k) for k in INTERACTION_FIELDS}
     if row.get("reasoning_version") == LEGACY_V1:
         # The original generate_v1 ledgers serialized split_group_id before turn.
-        fields = ("episode_id", "split_group_id", "turn", *TAG_FIELDS)
-        metadata = {k: metadata[k] for k in fields if k in metadata}
-    return {**sample, **metadata, "eligibility": row["eligibility"]}
+        ordered = ("episode_id", "split_group_id", "turn", *TAG_FIELDS)
+        metadata = {k: metadata[k] for k in ordered if k in metadata}
+    return {**sample, **metadata, "eligibility": row["eligibility"], **fields}
+
+
+def _candidate(row, images, *, fast):
+    sample = assemble_sft(adapt_generated(row, images), think_mode="fast" if fast else "cot")
+    return _flat(sample, row)
+
+
+def _multiturn_views(rows, emit):
+    """Emit only selected frames, including advances excluded from supervision."""
+    for _, group in groupby(rows, key=lambda r: r["episode_id"]):
+        prefix = []
+        for row in group:
+            prefix.append(row)
+            if not row["supervision"]["loss"]:
+                continue
+            spec = adapt_generated_multiturn(prefix)
+            if not spec.prior_visual:
+                continue
+            sample = assemble_multiturn_sft(spec)
+            images = []
+            for turn in prefix:
+                if turn["turn"] in spec.metadata["visual_turns"]:
+                    for name, data in _images(turn["observation"], adapter_for(turn)):
+                        emit(name, data)
+                        images.append(name)
+            sample["images"] = images
+            yield _flat(sample, row)
+
+
+def interaction_summary(rows, multi):
+    counts = Counter(s["dialogue_turns"] for s in multi)
+    targets = {(r["episode_id"], r["turn"]): r for r in rows}
+    return {
+        "single_turn_chunk": sum(r["supervision"]["loss"] for r in rows),
+        "multiturn_rethink": len(multi),
+        "multiturn_by_turns": {str(n): counts[n] for n in (2, 3)},
+        "multiturn_with_error_anchor": sum(s["has_error_anchor"] for s in multi),
+        "multiturn_error_diagnosis_turns": sum(
+            in_recovery(targets[s["episode_id"], s["turn"]], s["has_error_anchor"]) for s in multi
+        ),
+    }
 
 
 def export(source, dest, *, mirror_html=None, legacy_controls=None):
@@ -814,6 +887,14 @@ def export(source, dest, *, mirror_html=None, legacy_controls=None):
     audit, candidates = dest / "audit", dest / "candidates"
     audit.mkdir()
     (candidates / "images").mkdir(parents=True)
+
+    def emit(name, data):
+        path = candidates / name
+        if not path.exists():
+            path.write_bytes(data)
+        if path.read_bytes() != data:
+            raise ValueError("Exported image does not match the observed frame")
+
     slow, fast, rejected = [], [], []
     for row in rows:
         if not row["supervision"]["loss"]:
@@ -821,24 +902,21 @@ def export(source, dest, *, mirror_html=None, legacy_controls=None):
             continue
         images = []
         for relative, data in _images(row["observation"], adapter_for(row)):
-            path = candidates / relative
-            if not path.exists():
-                path.write_bytes(data)
-            if path.read_bytes() != data:
-                raise ValueError("Exported image does not match the observed frame")
+            emit(relative, data)
             images.append(relative)
         slow.append(_candidate(row, images, fast=False))
         fast.append(_candidate(row, images, fast=True))
     write_jsonl(candidates / "sft_cot.jsonl", slow)
     write_jsonl(candidates / "fast_measured_rollout.jsonl", fast)
+    multi = list(_multiturn_views(rows, emit))
+    write_jsonl(candidates / "sft_cot_multiturn.jsonl", multi)
     views = [_view(r) for r in rows]
     if revision:
-        for view in views:
-            view["reasoning_version"] = REASONING_VERSION
-            view["provenance"]["revised"] = view["loss"]
+        for row, view in zip(rows, views, strict=True):
+            view["provenance"]["revised"] = "quality_before" in row
     write_jsonl(audit / "episode_actions_view.jsonl", views)
     write_jsonl(audit / "rejected.jsonl", rejected)
-    return _report(rows, dest, mirror_html, revision)
+    return _report(rows, dest, mirror_html, revision, interaction_summary(rows, multi))
 
 
 def report(source, dest, *, mirror_html=None, legacy_controls=None):
@@ -1082,9 +1160,11 @@ def _quality_table(rows):
     accepted = [r for r in rows if r["supervision"]["loss"] is True]
     if not accepted:
         return "<p>没有合格监督轮次。</p>"
+    revised = [r for r in accepted if "quality_before" in r]
+    # Compare the same cohort before and after a scoped refresh.
+    accepted = revised or accepted
     n = len(accepted)
-    revised = "quality_before" in accepted[0]
-    before = [r["quality_before"] for r in accepted] if revised else []
+    before = [r["quality_before"] for r in revised]
     after = [_quality_flags(r) for r in accepted]
     metrics = []
     for key, label in (
@@ -1098,7 +1178,7 @@ def _quality_table(rows):
         metrics.append(
             [
                 label,
-                f"{sum(m[key] for m in before)}/{n}" if revised else "—",
+                f"{sum(m[key] for m in before)}/{len(revised)}" if revised else "—",
                 f"{sum(m[key] for m in after)}/{n}",
             ]
         )
@@ -1108,12 +1188,12 @@ def _quality_table(rows):
                 [
                     "固定控制 JSON 逐字节一致",
                     "原始对照",
-                    f"{sum(r['fixed_control_match'] for r in accepted)}/{n}",
+                    f"{sum(r['fixed_control_match'] for r in revised)}/{len(revised)}",
                 ],
                 [
                     "公开观测图像一致",
                     "原始对照",
-                    f"{sum(r['matching_images'] for r in accepted)}/{n * len(adapter_for(accepted[0]).cameras)}",
+                    f"{sum(r['matching_images'] for r in revised)}/{sum(r['requested_images'] for r in revised)}",
                 ],
             ]
         )
@@ -1665,8 +1745,10 @@ def _filters(episodes, gallery):
     return "".join(result) + "</div>"
 
 
-def _report(rows, dest, mirror_html, revision):
+def _report(rows, dest, mirror_html, revision, interactions=None):
     summary = summarize(rows, revision)
+    if interactions is not None:
+        summary["interaction_summary"] = interactions
     dist = summary["distribution_summary"]
     episodes = [list(group) for _, group in groupby(rows, key=lambda r: r["episode_id"])]
     gallery = {}

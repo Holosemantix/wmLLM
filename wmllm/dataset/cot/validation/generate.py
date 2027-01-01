@@ -10,7 +10,13 @@ from wmllm.agent.backends import InvokeRequest
 from wmllm.api.types import CameraFrame, ThinkMode
 
 from ..core.codec import sha256_hex
-from ..sft_assembly import assemble_posthoc_sft_example, posthoc_examples
+from ..sft_assembly import (
+    adapt_generated_multiturn,
+    advanced_actions,
+    assemble_posthoc_sft_example,
+    in_recovery,
+    posthoc_examples,
+)
 from ..sim_adapters import DEFAULT_ENV, adapter_for, check_layouts, get_sim_adapter
 from .forward import (
     CATEGORIES,
@@ -92,6 +98,7 @@ __all__ = [
     "public_request",
     "public_user",
     "request_identity",
+    "rethink_frame_hashes",
     "rethink_inputs",
     "revision_identity",
     "template_violations",
@@ -191,7 +198,7 @@ def executed_prefix(turns, *, profile=None):
     history = []
     protocol = (profile or get_sim_adapter()).protocol("actions", 24, False)
     for row in turns:
-        actions = [r["action"] for r in row["execution"]["step_records"] if r["advanced"] is True]
+        actions = advanced_actions(row)
         if actions:
             obj = {"actions": actions}
             protocol.parse_response(compact(obj))
@@ -276,8 +283,8 @@ def public_request(
     return request, prompt, fast
 
 
-def revision_identity(settings, row):
-    return (
+def revision_identity(settings, row, prior_views=()):
+    identity = (
         REASONING_VERSION,
         settings["model"],
         settings["effort"],
@@ -285,6 +292,13 @@ def revision_identity(settings, row):
         row["episode_id"],
         row["turn"],
     ) + _profile_identity(row)
+    if settings.get("visual_history"):
+        profile = adapter_for(row)
+        identity += (
+            "visual_history",
+            *((v["turn"], *frame_hashes(v["frames"], profile=profile)) for v in prior_views),
+        )
+    return identity
 
 
 def frame_hashes(frames, *, profile=None):
@@ -292,8 +306,19 @@ def frame_hashes(frames, *, profile=None):
     return [sha256_hex(base64.b64decode(frames[name], validate=True)) for name in profile.cameras]
 
 
-def rethink_inputs(rows):
+def rethink_frame_hashes(inputs):
+    """Bind the full sequence of wire images, including repeated camera names."""
+    return [
+        digest
+        for view in (*inputs.get("prior_views", ()), inputs)
+        for digest in frame_hashes(view["frames"], profile=inputs["profile"])
+    ]
+
+
+def rethink_inputs(rows, *, visual_history=False, rethink_scope="all"):
     """Only expose the causal prefix, current public evidence and original control bytes."""
+    if rethink_scope not in ("all", "recovery"):
+        raise ValueError("Invalid rethink scope")
     prior = []
     for row in rows:
         if prior and row["episode_id"] != prior[-1]["episode_id"]:
@@ -301,9 +326,33 @@ def rethink_inputs(rows):
         if row["supervision"]["loss"] is True:
             observation = row["observation"]
             profile = adapter_for(row)
+            extra = {}
+            if visual_history or rethink_scope == "recovery":
+                spec = adapt_generated_multiturn([*prior, row])
+                if rethink_scope == "recovery" and not (
+                    spec.prior_visual and in_recovery(row, spec.metadata["has_error_anchor"])
+                ):
+                    prior.append(row)
+                    continue
+                if visual_history:
+                    extra = {
+                        "visual_history": True,
+                        "prior_views": [
+                            {
+                                "turn": h.turn,
+                                "state": public_measurement(h.state, profile=profile),
+                                "feedback": feedback_for_next_turn(h.feedback, profile=profile),
+                                "frames": dict(zip(profile.cameras, h.images, strict=True)),
+                                "actions": h.actions,
+                                "prefix": h.prefix,
+                            }
+                            for h in spec.prior_visual
+                        ],
+                    }
             yield (
                 row,
                 {
+                    **extra,
                     "instruction": row["instruction"],
                     "state": public_measurement(observation["state"], profile=profile),
                     "profile": profile,
@@ -332,6 +381,8 @@ def build_rethink_request(
     effort,
     include_subtask=True,
     profile=None,
+    visual_history=False,
+    prior_views=(),
 ):
     """Never accept a ledger row or a source answer as a request argument."""
     from wmllm.agent.backends.invoke import validate_request_messages_and_frames
@@ -343,12 +394,44 @@ def build_rethink_request(
         raise ValueError("Private control")
     for prefix in history:
         profile.protocol("actions", 24, False).parse_response(compact(prefix))
-    user = public_user(instruction, state, history, feedback, profile=profile)
+    wire_frames = []
+    user = ""
+    developer = RETHINK_TRANSPORT.strip()
+    if len(prior_views) > 2 or (prior_views and not visual_history):
+        raise ValueError("Unexpected prior observations")
+    consumed = previous = 0
+    for view in prior_views:
+        turn = view["turn"]
+        if type(turn) is not int or turn <= previous:
+            raise ValueError("Invalid prior turn")
+        previous = turn
+        commands = [*view["prefix"], {"actions": view["actions"]}]
+        if history[consumed : consumed + len(commands)] != commands:
+            raise ValueError("Historical actions do not match executed prefix")
+        consumed += len(commands)
+        if view["prefix"]:
+            user += "Executed prefix (oldest first)\n" + compact(view["prefix"]) + "\n"
+        if incoming := feedback_for_next_turn(view.get("feedback"), profile=profile):
+            user += "Prior execution receipt\n" + compact(incoming) + "\n"
+        user += f"Prior t{turn} measured pose\n" + compact(public_measurement(view["state"], profile=profile))
+        user += "\n" + "".join(f"[prior_t{turn}:{name}]<image>" for name in profile.cameras)
+        user += "\nActually executed actions\n" + compact(view["actions"]) + "\n\n"
+        wire_frames.extend(_camera_frames(view["frames"], profile))
+    if prior_views:
+        developer += (
+            " Compare prior and current images with changes in measured poses and apertures. "
+            "Diagnose discrepancies after executed motion and explain the next physical effects "
+            "without changing the fixed control or assuming a future result."
+        )
+        user += "Current observation\n"
+    user += public_user(instruction, state, history[consumed:], feedback, profile=profile)
     user += "\n\nFixed control (explain only)\n" + fixed_action_json + "\n"
-    user += "".join(f"[{name}]<image>" for name in profile.cameras)
+    label = "current:" if visual_history else ""
+    user += "".join(f"[{label}{name}]<image>" for name in profile.cameras)
+    wire_frames.extend(_camera_frames(frames, profile))
     request = InvokeRequest(
-        messages=_wire_messages(user, limit, include_subtask, RETHINK_TRANSPORT.strip(), profile),
-        frames=tuple(_camera_frames(frames, profile)),
+        messages=_wire_messages(user, limit, include_subtask, developer, profile),
+        frames=tuple(wire_frames),
         schema=RETHINK_SCHEMA,
         schema_name="rethink_control",
         effort=effort,

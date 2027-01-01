@@ -1,4 +1,4 @@
-"""Metadata-only migration of the frozen Sim-CoT collections and their SFT views."""
+"""Offline metadata and visual SFT migrations for frozen Sim-CoT collections."""
 
 import json
 from itertools import groupby
@@ -123,3 +123,104 @@ def migrate_revision(source, original, rows, updates):
             manifest[key] = sha256_hex(updates[target])
             updates[path] = _json(manifest)
     _views(source, rows, updates)
+
+
+# This is a closed migration set. Never discover production runs by glob or status.
+COMPLETED = (
+    "sim_distill_pilot_v3_20261230/pilot",
+    "sim_distill_pilot_supp_20261230/pilot_supp",
+    "sim_generate_batch1_20261230/batch1",
+    "sim_generate_batch1_20261230/batch1_aligned",
+    "sim_generate_batch2_300_20261231/batch2_complete",
+    "sim_cot_v1_10k_20261231/runs/shard_01_trossen",
+    "sim_cot_v1_10k_20261231/runs/shard_02_libero",
+    "sim_cot_v1_10k_20261231/runs/shard_03_inspatio",
+    "sim_cot_v1_10k_20261231/runs/shard_04_robotwin",
+)
+
+
+def _interactions(source, updates):
+    from .audit.generate import (
+        _multiturn_views,
+        _projection,
+        _verify_candidate_images,
+        interaction_summary,
+    )
+    from .sft_assembly import interaction
+    from .validation.generate import LEGACY, manifest_version
+
+    # Original distill pilots predate counterfactual branch A. Preserve their
+    # recorded verdicts without invoking a simulator to recreate the branch.
+    manifest = source / "manifest.json"
+    summary = json.loads((source / "summary.json").read_bytes())
+    count = sum(summary["distribution_summary"]["supervised_turns"].values())
+    # No examples are reconstructed for an empty frozen run. Verify both
+    # empty views against its loss masks even if the live protocol has evolved.
+    if count == 0:
+        rows = list(iter_jsonl(source / "turns.jsonl"))
+        if any(row["supervision"]["loss"] for row in rows):
+            raise ValueError("Nonempty supervision in empty collection")
+    elif manifest.exists() and manifest_version(json.loads(manifest.read_bytes())) == LEGACY:
+        rows = list(iter_jsonl(source / "turns.jsonl"))
+        for row in rows:
+            row["reasoning_version"] = LEGACY
+        _verify_candidate_images(source, rows)
+    else:
+        rows, _ = _projection(source)
+    candidates = source / "candidates"
+    selected = [r for r in rows if r["supervision"]["loss"]]
+    for name in ("sft_cot.jsonl", "fast_measured_rollout.jsonl"):
+        path = candidates / name
+        samples = list(iter_jsonl(path))
+        if _jsonl(samples) != path.read_bytes():
+            raise ValueError(f"Cannot preserve original serialization: {path}")
+        for sample, row in zip(samples, selected, strict=True):
+            if sample["split_group_id"] != row["layout_hash"] or sample["eligibility"] != row["eligibility"]:
+                raise ValueError(f"Candidate provenance mismatch: {path}")
+            if (
+                name == "sft_cot.jsonl"
+                and sample["messages"][-1]["content"] != row["teacher_reply"]["raw_text"]
+            ):
+                raise ValueError(f"Different target text: {path}")
+            sample.update(interaction([row["turn"]]))
+        updates[path] = _jsonl(samples)
+
+    def emit(name, data):
+        path = candidates / name
+        if not path.exists():
+            updates[path] = data
+        elif path.read_bytes() != data:
+            raise ValueError(f"Image digest mismatch: {path}")
+
+    multi = list(_multiturn_views(rows, emit))
+    updates[candidates / "sft_cot_multiturn.jsonl"] = _jsonl(multi)
+    path = source / "summary.json"
+    if count != len(selected):
+        raise ValueError(f"Supervision count mismatch: {path}")
+    summary["interaction_summary"] = interaction_summary(rows, multi)
+    updates[path] = _json(summary)
+    return summary["interaction_summary"]
+
+
+def backfill_interactions(work, *, apply=False):
+    """Preflight all nine immutable inputs before publishing any derived views."""
+    from .problem_bank import _write
+
+    updates = {}
+    for name in COMPLETED:
+        counts = _interactions(work / name, updates)
+        print(name, json.dumps(counts), flush=True)
+    if apply:
+        for path, data in updates.items():
+            _write(path, data)
+
+
+if __name__ == "__main__":
+    import argparse
+    from pathlib import Path
+
+    parser = argparse.ArgumentParser(description="Backfill the nine completed visual SFT collections offline")
+    parser.add_argument("--work", type=Path, default=Path("work"))
+    parser.add_argument("--apply", action="store_true", help="Publish after preflight (default dry run)")
+    args = parser.parse_args()
+    backfill_interactions(args.work, apply=args.apply)

@@ -537,3 +537,16 @@ def test_offline_tag_migration_only_changes_metadata(tmp_path):
     again = {}
     migrate_collection(tmp_path, again)
     assert not again
+
+
+def test_backfill_uses_only_completed_runs(tmp_path, monkeypatch):
+    from wmllm.dataset.cot import backfill
+
+    seen = []
+    monkeypatch.setattr(backfill, "_interactions", lambda path, updates: seen.append(path.name))
+    backfill.backfill_interactions(tmp_path)
+    assert seen == [
+        "pilot", "pilot_supp", "batch1", "batch1_aligned", "batch2_complete",
+        "shard_01_trossen", "shard_02_libero", "shard_03_inspatio", "shard_04_robotwin",
+    ]
+    assert not list(tmp_path.iterdir())
