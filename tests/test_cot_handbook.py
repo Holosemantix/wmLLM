@@ -295,7 +295,13 @@ def test_problem_bank_and_diagrams():
             re.DOTALL,
         )
         if section == "comparison":
-            layers = figures[2:]
+            layers = figures[2:4]
+            branches = figures[4:]
+            assert [name for name, _ in branches] == ["desktop", "mobile"]
+            for _, graph in branches:
+                assert all(word in graph for word in (
+                    "同一物理起点", "高效直达", "探索绕行", "纠偏续接", "末尾重采", "同源失败对照"
+                ))
             assert [name for name, _ in layers] == ["desktop", "mobile"]
             for _, graph in layers:
                 assert all(word in graph for word in (

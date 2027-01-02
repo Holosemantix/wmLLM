@@ -27,6 +27,7 @@ from scripts.reports.sync_team import (
     read_sheet,
     render,
     render_header,
+    render_pools,
     sim_comments,
 )
 from wmllm.dataset.cot.capabilities import CAPABILITY_COLUMNS
@@ -206,12 +207,14 @@ def test_indexes_only(workbook):
         source = contents[pos]
         assert SHEETS[pos] in source
         assert (
-            source.count("<table") == 1
+            source.count("<table") == (2 if prefix == "sim" else 1)
             and "<pre" not in source
             and "data:image/" not in source
         )
         assert not list(sheet.iter(S + "drawing"))
         numbers = row_numbers(cells, "BCBE"[pos], 5 if prefix == "sim" else 3)
+        if prefix == "sim":
+            numbers = [n for n in numbers if n <= 16]
         for view in (source, index):
             ids = re.findall(rf'<tr\b[^>]*\bid="{prefix}-(\d+)"', view)
             assert sorted(map(int, ids)) == numbers
@@ -301,7 +304,7 @@ def test_workbook_preservation(workbook):
         "#'SFT实验记录'!A2",
     ]
     for (sheet, _, _), extent, freeze in zip(
-        workbook, ("N16", "M5", "AG15", "S37"), ("C3", "C3", "E5", "C3"), strict=True
+        workbook, ("N16", "M5", "AG32", "S37"), ("C3", "C3", "E5", "C3"), strict=True
     ):
         assert sheet.find(S + "dimension").get("ref") == "A1:" + extent
         pane = sheet.find(".//" + S + "pane")
@@ -320,7 +323,7 @@ def test_workbook_preservation(workbook):
             scoped = [n.text for n in names if n.get("localSheetId") == str(i)]
             assert len(scoped) == 2 and all(t.startswith(f"'{name}'!") for t in scoped)
             if i == 2:
-                assert "'仿真CoT轨迹生成'!$A$1:$AG$15" in scoped
+                assert "'仿真CoT轨迹生成'!$A$1:$AG$32" in scoped
         for i, count in [(1, 14), (2, 18), (3, 24)]:
             comments = ET.fromstring(book.read(f"xl/comments/comment{i}.xml"))
             assert len(list(comments.iter(S + "comment"))) == count
@@ -379,18 +382,18 @@ def test_invalid_sim_comments(bad):
 
 def test_matrix_headers(workbook):
     sheet, values, _ = workbook[2]
-    assert sheet.find(S + "dimension").get("ref") == "A1:AG15"
+    assert sheet.find(S + "dimension").get("ref") == "A1:AG32"
     assert sheet.find(f".//{S}pane").get("topLeftCell") == "E5"
     assert all(coordinate(c.get("r"))[0] in SIM.columns for c in sheet.iter(S + "c"))
     assert all(int(c.get("max")) <= 33 and c.get("hidden", "0") == "0" for c in sheet.iter(S + "col"))
-    assert sheet.find(f".//{S}dataValidation").get("sqref") == "E5:AB15"
+    assert sheet.find(f".//{S}dataValidation").get("sqref") == "E5:AB16"
     expected = (
         "A2:D2 E2:G2 H2:M2 N2:S2 T2:W2 X2:AB2 AC2:AG2 "
         "A3:B3 C3:D3 E3:G3 H3:M3 N3:O3 P3:Q3 R3:S3 T3:U3 V3:W3 X3:Y3 Z3:AB3 AC3:AE3 AF3:AG3 "
-        "A5:A6 A8:A12 B12:D12 A13:A14"
+        "A5:A6 A8:A12 B12:D12 A13:A14 A18:R18 A19:D19 E19:H19 I19:L19 M19:R19 A30:R30 A31:R31 A32:R32"
     )
     refs = {m.get("ref") for m in sheet.iter(S + "mergeCell")}
-    assert {ref for ref in refs if not ref.endswith("1")} == set(expected.split())
+    assert {ref for ref in refs if coordinate(ref.split(":")[0])[1] != 1} == set(expected.split())
     assert [values[c + "2"] for c in [*"AEHNTX", "AC"]] == [
         "版本与四层来源", "空间定位", "单臂与通用功能", "双臂协同", "试探标定", "纠错接管", "产出样例与排产账单",
     ]
@@ -413,10 +416,10 @@ def test_matrix_headers(workbook):
 
 def test_simulation_evidence(workbook):
     sheet, cells, links = workbook[2]
-    assert row_numbers(cells, "C", 5) == [5, 6, 7, 8, 9, 10, 11, 13, 14, 15]
+    assert row_numbers(cells, "C", 5) == [5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16, *range(20, 30)]
     assert [cells[f"A{i}"].split()[1] for i in (5, 7, 8, 13)] == ["V0.1", "V0.2", "V1.0", "V1.1"]
-    assert [cells[f"AG{i}"].split("（")[0] for i in range(5, 16)] == (
-        ["试产待核验"] * 3 + ["待排产"] * 5 + ["二期储备"] * 3
+    assert [cells[f"AG{i}"].split("（")[0] for i in range(5, 17)] == (
+        ["试产待核验"] * 3 + ["待排产"] * 5 + ["二期储备"] * 4
     )
     bank = json.loads((DOCS.parent / "configs/data/cot/problem_bank/sim_cot_v1_10k_manifest.json").read_bytes())
     expected = {
@@ -425,9 +428,10 @@ def test_simulation_evidence(workbook):
         7: ([28,9,36,20,23,0], [0,0,0,15, 0,42,49,10,0], 116, 300),
         13: ([15,15,0,15,0,15,0,0,0,0,0,0,0,0,0], [15,10,10,5, 20,0,0,0,0], 60, None),
         14: ([0,0,0,0,0,36], [4,4,12,0, 16,0,0,0,0], 36, None),
+        16: ([16]*15, [16,16,16,48,48,16,40,40,0], 240, None),
         15: ([15,15,15,15,0,0,0,0,0,20,0,10,10,20,0], [25,20,25,15,0,15,0,20,0], 120, None),
     }
-    for n in range(5, 16):
+    for n in range(5, 17):
         vector = [int(cells[f"{col}{n}"]) for col in SIM.columns[4:28]]
         if n in expected:
             tasks, mechanisms, count, attempts = expected[n]
@@ -436,7 +440,7 @@ def test_simulation_evidence(workbook):
             if attempts:
                 assert f" / {attempts:,} 局" in cells[f"AC{n}"]
             else:
-                assert cells[f"AC{n}"] == f"{count} 储备"
+                assert cells[f"AC{n}"] == f"{count} 储备" + ("\n60 起点组 × 4 分支" if n == 16 else "")
         else:
             count = [3200,3200,256,3344,10000][n-8]
             if n < 12:
@@ -537,7 +541,7 @@ def test_matrix_preview(notebook, sim_notes):
         )
     assert view.count('<table class="simulation">') == 1
     table = view.split('<table class="simulation">')[1].split("</table>")[0]
-    assert "5 个版本 · 7 个环境 · 10 条来源登记 · 1 条规划汇总" in table
+    assert "6 个版本 · 7 个环境 · 10 条来源登记 · 1 条规划汇总 · 1 条采样策略" in table
     assert "371 局 · 159 合格 · 394 轮" in table
     assert table.count("&lt;think&gt;") == 3 and "<think>" not in table
     batch2 = table.split('<tr id="sim-7">')[1].split("</tr>")[0]
@@ -571,7 +575,7 @@ def test_matrix_preview(notebook, sim_notes):
         assert f"<li><b>{SIM_FIELDS[i]}</b>　{note}</li>" in unescape(details)
     assert '<td class="col0" rowspan="5"><strong>Sim-CoT V1.0' in table
     assert '<tr id="sim-12" class="subtotal"><td class="col1" colspan="3">' in table
-    assert re.findall(r'<tr id="sim-(\d+)"', table) == [str(n) for n in range(5, 16)]
+    assert re.findall(r'<tr id="sim-(\d+)"', table) == [str(n) for n in range(5, 17)]
     for old, new in enumerate(("sim-5", "sim-6", "post-3", "post-4", "post-5"), 3):
         alias = f'id="build-{old}"'
         assert (
@@ -666,7 +670,7 @@ def test_simulation_source_and_batch_validation(workbook, sim_sheet):
         anchor(DOCS, "../cot.html#absent-section", "样例", False)
 
 
-@pytest.mark.parametrize("row", range(5, 16))
+@pytest.mark.parametrize("row", range(5, 17))
 @pytest.mark.parametrize("status", ["正式已验收产出", "已核验", "试产待核验 · 正式已验收产出"])
 def test_no_unverified_output(sim_sheet, row, status):
     sim_sheet[0][f"AG{row}"] = (status, "", "")
@@ -677,6 +681,7 @@ def test_no_unverified_output(sim_sheet, row, status):
 @pytest.mark.parametrize(
     "changes,error",
     [
+        ({"C16": "虚拟环境"}, "复用四源"),
         ({"C6": "FineART Bimanual · 四任务"}, "重复登记"),
         ({"D7": ""}, "缺少必填的本体视角"),
         ({"B11": "SAPIEN"}, "引擎"),
@@ -1774,3 +1779,32 @@ def test_visual_dialogue_is_an_output_dimension(workbook):
     for row in range(8, 13):
         ref = f"AD{row}"
         assert sim[ref] == plan[ref] and "单轮集中 + 2~3轮视觉闭环双视图" in sim[ref]
+
+def test_sealed_matrix_and_links(workbook, sim_sheet):
+    sheet, cells, links = workbook[2]
+    assert links["AE12"] == "../cot.html#episode-retention"
+    assert links["AE16"] == "../cot.html#counterfactual-diversity"
+    assert "零删除" in cells["AE12"] and "人工复核" in cells["AE12"]
+    assert not any(coordinate(ref)[1] == 17 for ref in cells)
+    for n in range(21, 30):
+        for col in SIM.columns[2:18]:
+            assert sheet.find(f".//{S}c[@r='{col}{n}']").get("t") == "n"
+        nums = [int(cells[f"{col}{n}"]) for col in SIM.columns[2:18]]
+        assert sum(nums[6:10]) == nums[1] == sum(nums[10:12])
+        assert sum(nums[10:]) == nums[0]
+    assert (cells["C28"],cells["D28"],cells["N27"],cells["F25"]) == ("3463","835","77","128")
+    body = render_pools(sim_sheet[0])
+    for file in (DOCS / "cot.html", ASSETS / "index.html", TEAM / "preview.ipynb"):
+        text = file.read_text()
+        if file.suffix == ".ipynb":
+            text = "".join(json.loads(text)["cells"][-1]["source"])
+        assert text.count(body) == 1
+
+
+@pytest.mark.parametrize("fields", [("I28",), ("P27",), ("M21", "O21"), ("E25",)])
+def test_reject_pool_drift(sim_sheet, fields):
+    cells = sim_sheet[0]
+    for i, ref in enumerate(fields):
+        cells[ref] = (cells[ref][0] + (1 if not i else -1), "", "")
+    with pytest.raises(ValueError, match="不守恒|冻结摘要"):
+        render_pools(cells)

@@ -36,6 +36,14 @@ def file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def write_if_changed(path: Path, data: bytes) -> None:
+    if not path.exists() or path.read_bytes() != data:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_bytes(data)
+        tmp.replace(path)
+
+
 def write_sha256sums(directory: Path) -> Path:
     entries: list[str] = []
     for p in sorted(directory.rglob("*")):

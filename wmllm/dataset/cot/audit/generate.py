@@ -149,7 +149,7 @@ def _context(row, prior, job, settings, version, checkpoint):
     return history
 
 
-def _verify_candidate_images(source, rows, *, strict=False):
+def verify_candidate_images(source, rows, *, strict=False):
     """If views already exist, follow only image paths derived from the verified input."""
     candidates = source / "candidates"
     views = [candidates / name for name in ("sft_cot.jsonl", "fast_measured_rollout.jsonl")]
@@ -193,7 +193,7 @@ def _verify_candidate_images(source, rows, *, strict=False):
             if (candidates / name).read_bytes() != data:
                 raise ValueError("Historical image differs from verified evidence")
 
-        for actual, expected in zip(iter_jsonl(path), _multiturn_views(rows, verify), strict=True):
+        for actual, expected in zip(iter_jsonl(path), multiturn_views(rows, verify), strict=True):
             if actual != expected:
                 raise ValueError("Multiturn candidate differs from verified episode")
 
@@ -234,7 +234,7 @@ def _projection(source, legacy_controls=None):
     }
 
 
-def _verified(source, legacy_controls=None):
+def verified_rows(source, legacy_controls=None):
     return _projection(source, legacy_controls)[0]
 
 
@@ -390,7 +390,7 @@ def verify_reasoning_revisions(source, manifest=None):
         or manifest["replayed_tokens"] != billing["replayed"]["total_tokens"]
     ):
         raise ValueError("Revision billing mismatch")
-    _verify_candidate_images(source, rows, strict=True)
+    verify_candidate_images(source, rows, strict=True)
     return rows
 
 
@@ -538,7 +538,7 @@ def _verified_collection(source, legacy_controls=None):
     for row in rows:
         if row["supervision"]["loss"]:
             row["reasoning_version"] = REASONING_VERSION if version == VERSION else version
-    _verify_candidate_images(source, rows, strict=version != LEGACY)
+    verify_candidate_images(source, rows, strict=version != LEGACY)
     return rows
 
 
@@ -846,7 +846,7 @@ def _candidate(row, images, *, fast):
     return _flat(sample, row)
 
 
-def _multiturn_views(rows, emit):
+def multiturn_views(rows, emit):
     """Emit only selected frames, including advances excluded from supervision."""
     for _, group in groupby(rows, key=lambda r: r["episode_id"]):
         prefix = []
@@ -882,6 +882,12 @@ def interaction_summary(rows, multi):
     }
 
 
+# Historical audit readers still use these names.
+_verified = verified_rows
+_multiturn_views = multiturn_views
+_verify_candidate_images = verify_candidate_images
+
+
 def export(source, dest, *, mirror_html=None, legacy_controls=None):
     rows, revision = _projection(source, legacy_controls)
     audit, candidates = dest / "audit", dest / "candidates"
@@ -908,7 +914,7 @@ def export(source, dest, *, mirror_html=None, legacy_controls=None):
         fast.append(_candidate(row, images, fast=True))
     write_jsonl(candidates / "sft_cot.jsonl", slow)
     write_jsonl(candidates / "fast_measured_rollout.jsonl", fast)
-    multi = list(_multiturn_views(rows, emit))
+    multi = list(multiturn_views(rows, emit))
     write_jsonl(candidates / "sft_cot_multiturn.jsonl", multi)
     views = [_view(r) for r in rows]
     if revision:
@@ -916,7 +922,18 @@ def export(source, dest, *, mirror_html=None, legacy_controls=None):
             view["provenance"]["revised"] = "quality_before" in row
     write_jsonl(audit / "episode_actions_view.jsonl", views)
     write_jsonl(audit / "rejected.jsonl", rejected)
-    return _report(rows, dest, mirror_html, revision, interaction_summary(rows, multi))
+    summary = _report(rows, dest, mirror_html, revision, interaction_summary(rows, multi))
+    # Production checks both the exit code and the original summary. A failed
+    # optional projection must remain recoverable via the strict offline CLI.
+    try:
+        from .trajectory_pools import export_episode_pools
+
+        export_episode_pools(rows, dest, source=source)
+    except Exception:
+        import logging
+
+        logging.getLogger(__name__).exception("Could not export episode pools in %s", dest)
+    return summary
 
 
 def report(source, dest, *, mirror_html=None, legacy_controls=None):

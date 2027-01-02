@@ -20,6 +20,7 @@ if __name__ == "__main__":
 
 from wmllm.dataset.cot.problem_bank import MANIFEST, MECHANISMS, MODES, TASKS
 from wmllm.dataset.cot.sim_adapters import SIM_ENV_ADAPTERS, SIM_EXPANSION_CATALOG
+from wmllm.dataset.cot.trajectory_pools import POOLS, STYLES
 
 DOCS = Path(__file__).resolve().parents[2] / "docs"
 S = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
@@ -207,7 +208,12 @@ def read_sheet(book, sheet, strings, formats, spec):
     cells = {}
     for c in root.iter(S + "c"):
         ref = c.get("r")
-        col, _ = coordinate(ref)
+        col, row = coordinate(ref)
+        if (
+            spec == SIM and col in SIM_COUNTS and 5 <= row <= 16
+            and (c.get("t", "n") != "n" or (row == 16 and c.find(S + "f") is not None))
+        ):
+            raise ValueError(f"能力配额须填数值，V1.3 使用原生整数，发现 {ref}")
         if spec == SIM and col not in spec.columns:
             raise ValueError(f"仿真矩阵仅允许 A:AG 列，发现 {ref}")
         v = c.findtext(S + "v", "")
@@ -274,7 +280,7 @@ def link_sources(sheets):
     for spec, (cells, _) in zip(LAYOUT, sheets):
         for ref, (value, fmt, url) in cells.items():
             col, row = coordinate(ref)
-            if row < spec.headers.stop:
+            if row < spec.headers.stop or (spec == SIM and row >= 16):
                 continue
             if (spec == POST and col == "B") or (spec == SIM and col == "C"):
                 name = sim_source(value)[2] if spec == SIM else str(value).strip()
@@ -452,9 +458,9 @@ def sim_vector(row, values):
 
 def validate_sim(rows, spans):
     """Check both independent partitions, including the non-record subtotal."""
-    if [r["number"] for r in rows] != list(range(5, 16)) or spans.get("B12") != (1, 3):
-        raise ValueError("仿真矩阵应为第 5–15 行，第 12 行为 B:D 合并规划汇总")
-    versions = {5: "0.1", 6: "0.1", 7: "0.2", 13: "1.1", 14: "1.1", 15: "1.2"}
+    if [r["number"] for r in rows] != list(range(5, 17)) or spans.get("B12") != (1, 3):
+        raise ValueError("仿真矩阵应为第 5–16 行，第 12 行为 B:D 合并规划汇总")
+    versions = {5: "0.1", 6: "0.1", 7: "0.2", 13: "1.1", 14: "1.1", 15: "1.2", 16: "1.3"}
     counts = {}
     totals = {}
     for entry in rows:
@@ -465,7 +471,18 @@ def validate_sim(rows, spans):
         version = versions.get(row, "1.0")
         if not str(values["A"]).startswith(f"Sim-CoT V{version} "):
             raise ValueError(f"A{row} 版本与矩阵分区不一致")
-        if row == SIM_TOTAL:
+        if row == 16:
+            if (
+                values["A"] != "Sim-CoT V1.3 同起点反事实多解组"
+                or values["B"] != "MuJoCo / PhysX"
+                or values["C"] != "四源在线环境复用 · 同起点多解\nK=4 反事实分支采样"
+                or values["D"] != "VX300s / Panda / PiPER / Aloha\n同初态多路径对照"
+                or values["AC"] != "240 储备\n60 起点组 × 4 分支"
+                or total != 240 or not set(SIM_ENVS) <= SIM_ENV_ADAPTERS.keys()
+            ):
+                raise ValueError("V1.3 须复用四源并保留 60 组 × 4 分支")
+            status = "二期储备"
+        elif row == SIM_TOTAL:
             if values["B"] != "V1.0 万题库合计 10,000 题":
                 raise ValueError("B12 应为 V1.0 万题库合计 10,000 题")
             status = SIM_STATUSES[row]
@@ -522,7 +539,7 @@ def render(docs, sheet, spec, notebook, comments=None, *, pages=None):
         {
             row
             for col, row in map(coordinate, cells)
-            if col in columns and row >= spec.headers.stop
+            if col in columns and row >= spec.headers.stop and (spec != SIM or row <= 16)
         }
     )
     for row in numbers:
@@ -544,7 +561,7 @@ def render(docs, sheet, spec, notebook, comments=None, *, pages=None):
         if missing:
             raise ValueError(f"{spec.name}第 {row} 行缺少必填的{missing}")
         key = tuple(current[c][0] for c in spec.required)
-        if spec == SIM and row != SIM_TOTAL:
+        if spec == SIM and row not in (SIM_TOTAL, 16):
             env, subset, _ = sim_source(current["C"][0])
             key = (current["A"][0], env, subset)
         if spec == POST:
@@ -589,7 +606,7 @@ def render(docs, sheet, spec, notebook, comments=None, *, pages=None):
             key += (config,)
             records.add(key)
             key += (step,)
-        if spec != SIM or row != SIM_TOTAL:
+        if spec != SIM or row not in (SIM_TOTAL, 16):
             if key in seen:
                 raise ValueError(f"{spec.name}第 {row} 行重复登记 {key}")
             seen.add(key)
@@ -618,12 +635,12 @@ def render(docs, sheet, spec, notebook, comments=None, *, pages=None):
         if not notebook:
             table.insert(1, "<colgroup>" + "<col>" * len(columns) + "</colgroup>")
         validate_sim(rows, spans)
-        versions = len({key[0] for key in seen})
+        versions = len({key[0] for key in seen}) + 1
         environments = len({key[1] for key in seen})
         summary = html.escape(str(cells.get("T1", ("",))[0]))
         table.insert(
             1,
-            f"<caption>{versions} 个版本 · {environments} 个环境 · {len(seen)} 条来源登记 · 1 条规划汇总　{summary}</caption>",
+            f"<caption>{versions} 个版本 · {environments} 个环境 · {len(seen)} 条来源登记 · 1 条规划汇总 · 1 条采样策略　{summary}</caption>",
         )
     merged = {}
     for col in spec.grouped:
@@ -673,6 +690,98 @@ def render(docs, sheet, spec, notebook, comments=None, *, pages=None):
         table.append("</tr>")
     table.append("</tbody></table>")
     return "".join(table), len(records if runs else seen)
+
+
+POOL_HEADERS = [
+    "数据版本",
+    "环境范围",
+    "采集总局",
+    "物理成功",
+    "起点组数",
+    "多解组数",
+    "成败对照",
+    "多优解组",
+    "高效直达",
+    "探索绕行",
+    "试错收敛",
+    "待核路径",
+    "严格合格",
+    "直用复核",
+    "纠偏续接",
+    "末尾重采",
+    "离线动力",
+    "异常待核",
+]
+
+
+def render_pools(cells):
+    """Validate every measured cell even on checkouts without the private ledgers."""
+    frozen = json.loads((DOCS / "team/sealed_20270101.json").read_bytes())
+    path = DOCS.parent / "work/sim_cot_derived/indexes/sealed_20270101/summary.json"
+    summary = json.loads(path.read_bytes()) if path.exists() else None
+    keys = ("v01", "v02", *SIM_ENVS, "v10", "all", "v13")
+    columns = SIM.columns[:18]
+    expected_cells = {"A18", "A19", "E19", "I19", "M19", "A30", "A31", "A32"}
+    expected_cells.update(f"{col}{n}" for n in range(20, 30) for col in columns)
+    if {ref for ref in cells if coordinate(ref)[1] > 16} != expected_cells:
+        raise ValueError("第 17 行须留空，分池表应限定于 A18:R32")
+    if [cells[c + "20"][0] for c in columns] != POOL_HEADERS:
+        raise ValueError("六池表头与口径不一致")
+    title = html.escape(cells["A18"][0])
+    parts = [
+        f'<h3 id="sim-path-pools">{title}</h3>',
+        '<div style="overflow:auto" tabindex="0" role="region" aria-label="封存轨迹统计">',
+        '<table class="path-pools" style="min-width:1450px"><thead><tr>',
+    ]
+    for col, width in zip("AEIM", (4, 4, 4, 6)):
+        parts.append(f'<th colspan="{width}">{html.escape(cells[col + "19"][0])}</th>')
+    parts.append("</tr><tr>" + "".join(f"<th>{v}</th>" for v in POOL_HEADERS) + "</tr></thead><tbody>")
+    for n, key in enumerate(keys, 21):
+        row = [cells[f"{c}{n}"][0] for c in columns]
+        nums = row[2:]
+        if any(type(v) not in (int, float) or v < 0 or int(v) != v for v in nums):
+            raise ValueError(f"第 {n} 行分池计数须为非负整数")
+        if sum(nums[6:10]) != nums[1] or sum(nums[10:]) != nums[0] or sum(nums[10:12]) != nums[1]:
+            raise ValueError(f"第 {n} 行路径、物理成功或分池不守恒")
+        if row != frozen[key]:
+            raise ValueError(f"第 {n} 行与冻结摘要不一致")
+        if summary is not None and key != "v13":
+            item = summary if key == "all" else summary["breakdown"][key]
+            expected = [
+                item[k]
+                for k in (
+                    "trajectories",
+                    "physical_successes",
+                    "origin_groups",
+                    "multi_groups",
+                    "mixed_groups",
+                    "multi_success_groups",
+                )
+            ]
+            expected.extend(item["path_styles"][k] for k in STYLES)
+            expected.extend(item["pools"][k] for k in POOLS)
+            if nums != expected:
+                raise ValueError(f"第 {n} 行与封存索引不一致")
+        parts.append('<tr class="sum">' if n in (27, 28) else "<tr>")
+        for col, value, heading in zip(columns, row, POOL_HEADERS, strict=True):
+            tag = "th" if col == "A" else "td"
+            label = html.escape(value) if isinstance(value, str) else str(int(value))
+            parts.append(f'<{tag} data-cell="{col}{n}" data-label="{heading}">{label}</{tag}>')
+        parts.append("</tr>")
+    parts.append("</tbody></table></div>")
+    for n in range(30, 33):
+        parts.append(f'<p class="sub">{html.escape(cells[f"A{n}"][0])}</p>')
+    return "".join(parts)
+
+
+def handbook_matrix(view):
+    # Notebook links are relative to team/. Preserve the live links in the handbook.
+    view = re.sub(r' id="(?:sim|build)-[0-9]+"', "", view)
+    return (
+        view.replace('href="#src-', 'href="assets/index.html#src-')
+        .replace('href="../cot.html#', 'href="#')
+        .replace('href="../assets/', 'href="assets/')
+    )
 
 
 def render_definitions(cells, comments):
@@ -817,7 +926,11 @@ def export(docs=DOCS, check=False):
         view, _ = render(docs, sheet, spec, True, tips, pages=pages)
         if spec == SIM:
             definitions = render_definitions(cells, comments)
-            view += "\n\n" + definitions
+            pools = render_pools(cells)
+            matrix = handbook_matrix(view)
+            view += "\n\n" + definitions + "\n\n" + pools
+            contents = replace_block(contents, r"<!-- pools -->.*?<!-- /pools -->",
+                                     "<!-- pools -->" + pools + "<!-- /pools -->", "封存分池")
             contents = replace_block(
                 contents, details_pattern, definitions, "子能力定义备注"
             )
@@ -861,6 +974,10 @@ def export(docs=DOCS, check=False):
         render_plan(cells, spans, comments),
         "Sim-CoT V1.0 规划矩阵",
     )
+    after = replace_block(after, r"<!-- pools -->.*?<!-- /pools -->",
+                          "<!-- pools -->" + pools + "<!-- /pools -->", "封存分池")
+    after = replace_block(after, r"<!-- matrix -->.*?<!-- /matrix -->",
+                          "<!-- matrix -->" + matrix + "<!-- /matrix -->", "全版本主矩阵")
     after = replace_block(after, details_pattern, definitions, "子能力定义备注")
     after = replace_block(after, r'<p id="sim-v1-shares">.*?</p>', summary, "双轴占比")
     for key, body in (

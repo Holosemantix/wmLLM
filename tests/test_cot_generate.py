@@ -2224,6 +2224,9 @@ def test_libero_offline_loop_audit_and_turn_override(tmp_path, monkeypatch):
     dest = tmp_path / "offline"
     dest.mkdir()
     summary = export(tmp_path, dest)
+    (episode,) = iter_jsonl(dest / "pools/episodes.jsonl")
+    assert episode["disposition"] == "accepted_sft"
+    assert json.loads((dest / "pools/manifest.json").read_bytes())["episode_count"] == 1
     dist = summary["distribution_summary"]
     assert dist["family_kinds"][family]["rollout"]["supervised_turns"] == 2
     assert "单臂控制" in (dest / "report.html").read_text()
@@ -2232,6 +2235,10 @@ def test_libero_offline_loop_audit_and_turn_override(tmp_path, monkeypatch):
     expected = derive_static_tags(job, env_id="libero")
     for sample in samples + list(iter_jsonl(dest / "candidates/fast_measured_rollout.jsonl")):
         assert expected.items() <= sample.items()
+        assert all(key not in json.dumps(sample["messages"]) for key in (
+            "capability_tags", "trajectory_group_id", "effective_split_group_id", "path_style",
+            "disposition", "review_flags", "usage_tags",
+        ))
     assert summary["capability_tag_counts"]["supervised_turns"]["coverage"]["铰链机关"] == 2
     assert "Executed prefix" in samples[1]["messages"][1]["content"]
     rows = list(iter_jsonl(tmp_path / "turns.jsonl"))

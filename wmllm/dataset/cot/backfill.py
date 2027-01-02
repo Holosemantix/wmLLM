@@ -141,10 +141,10 @@ COMPLETED = (
 
 def _interactions(source, updates):
     from .audit.generate import (
-        _multiturn_views,
-        _projection,
-        _verify_candidate_images,
         interaction_summary,
+        multiturn_views,
+        verified_rows,
+        verify_candidate_images,
     )
     from .sft_assembly import interaction
     from .validation.generate import LEGACY, manifest_version
@@ -164,9 +164,9 @@ def _interactions(source, updates):
         rows = list(iter_jsonl(source / "turns.jsonl"))
         for row in rows:
             row["reasoning_version"] = LEGACY
-        _verify_candidate_images(source, rows)
+        verify_candidate_images(source, rows)
     else:
-        rows, _ = _projection(source)
+        rows = verified_rows(source)
     candidates = source / "candidates"
     selected = [r for r in rows if r["supervision"]["loss"]]
     for name in ("sft_cot.jsonl", "fast_measured_rollout.jsonl"):
@@ -192,7 +192,7 @@ def _interactions(source, updates):
         elif path.read_bytes() != data:
             raise ValueError(f"Image digest mismatch: {path}")
 
-    multi = list(_multiturn_views(rows, emit))
+    multi = list(multiturn_views(rows, emit))
     updates[candidates / "sft_cot_multiturn.jsonl"] = _jsonl(multi)
     path = source / "summary.json"
     if count != len(selected):
@@ -204,7 +204,7 @@ def _interactions(source, updates):
 
 def backfill_interactions(work, *, apply=False):
     """Preflight all nine immutable inputs before publishing any derived views."""
-    from .problem_bank import _write
+    from .core.codec import write_if_changed
 
     updates = {}
     for name in COMPLETED:
@@ -212,7 +212,14 @@ def backfill_interactions(work, *, apply=False):
         print(name, json.dumps(counts), flush=True)
     if apply:
         for path, data in updates.items():
-            _write(path, data)
+            write_if_changed(path, data)
+
+
+def backfill_trajectory_pools(work, *, apply=False):
+    """Independent, additive migration. Never invoke the candidate migrations."""
+    from .audit.trajectory_pools import backfill_sealed
+
+    return backfill_sealed(work, apply=apply)
 
 
 if __name__ == "__main__":

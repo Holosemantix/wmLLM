@@ -22,6 +22,7 @@ from .capabilities import (
     mechanism,
 )
 from .core.codec import canonical_json, file_sha256, sha256_hex
+from .core.codec import write_if_changed as _write
 from .validation.forward import CHECKPOINTS, HOLDOUT, INTERVENTIONS, STARTS
 
 MANIFEST = ROOT / "configs/data/cot/problem_bank/sim_cot_v1_10k_manifest.json"
@@ -310,14 +311,6 @@ def _recipe(env, name, jobs):
         fields.update(ALOHA)
     prepare(fields, preflight=False)
     return {"steps": [dict(id=name, op="generate", **fields)]}
-
-
-def _write(path, data):
-    if not path.exists() or path.read_bytes() != data:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_bytes(data)
-        tmp.replace(path)
 
 
 def build(out, manifest_path=MANIFEST):

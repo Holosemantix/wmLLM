@@ -6,6 +6,7 @@ import base64
 import io
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from itertools import groupby
 from pathlib import Path
@@ -659,6 +660,19 @@ def _key(sample):
     )
 
 
+def _split_map(source):
+    if isinstance(source, Mapping):
+        return dict(source)
+    from .core.codec import iter_jsonl
+
+    result = {}
+    for row in iter_jsonl(source):
+        layout, component = row["split_group_id"], row["effective_split_group_id"]
+        if result.setdefault(layout, component) != component:
+            raise ValueError("Conflicting split groups")
+    return result
+
+
 class CoTSFTDataset:
     """One example per target, grouped by layout before choosing either view.
 
@@ -678,6 +692,7 @@ class CoTSFTDataset:
         seed=42,
         multiturn_records=(),
         split_groups=None,
+        split_group_map: Mapping[str, str] | Path | str | None = None,
         split=None,
         validation_ratio=0.1,
     ):
@@ -724,12 +739,23 @@ class CoTSFTDataset:
             else:
                 self.records = list(self.multi.values())
         if split_groups is not None or split is not None:
-            groups = None if split_groups is None else set(split_groups)
+            components = None if split_group_map is None else _split_map(split_group_map)
+
+            def effective(layout):
+                if components is None:
+                    return layout
+                value = components.get(layout)
+                if not isinstance(value, str) or not value.strip():
+                    raise ValueError("Missing effective split group")
+                return value
+
+            groups = None if split_groups is None else {effective(g) for g in split_groups}
 
             def belongs(item):
                 group = self._metadata(item)["split_group_id"]
                 if not group:
                     raise ValueError("Missing split group")
+                group = effective(group)
                 held_out = int(sha256_hex(str(group))[:16], 16) < validation_ratio * 2**64
                 return (groups is None or group in groups) and (
                     split is None or held_out == (split == "validation")
