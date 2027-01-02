@@ -44,6 +44,7 @@ class CalibratedBackend(RoboTwinWorkerBackend):
                 continue
             try:
                 self._reset_scene(replace(task, seed=candidate))
+                self.actual_seed = candidate
                 return
             except UnStableError:
                 continue
@@ -92,6 +93,7 @@ class GenerateWorker(AutonomousWorker):
     def _reset(self, scenario, seed):
         if self.worker is None:
             self.worker = CalibratedBackend()
+        self.obs = None
         self.worker.model = self.model
         self.instruction = self.worker.instruction_for(scenario)
         # rpc_start renders once in _observe via _frames. Layouts need only physics.
@@ -107,6 +109,64 @@ class GenerateWorker(AutonomousWorker):
         physical = self.worker.rpc_physical_state()
         return state_digest({"arms": physical["arms"], "objects": physical["objects"]})
 
+    def _require_static_light(self):
+        if getattr(self.worker._task_env, "crazy_random_light", False):
+            raise RuntimeError("Cannot skip frames with crazy_random_light enabled")
+
+    def _check_flags(self, observe, capture_states):
+        super()._check_flags(observe, capture_states)
+        if not observe and self.worker is not None:
+            self._require_static_light()
+
+    def _observe(self, observe=True):
+        if not observe:
+            self._require_static_light()
+            if self.obs is None:
+                self.obs = self.worker._extract_observation(include_frames=False)
+        return super()._observe(observe)
+
+    def _snapshot(self):
+        return self.worker.rpc_snapshot()["snapshot_id"]
+
+    def _restore(self, payload, drop):
+        self.worker.rpc_restore(snapshot_id=payload, drop=drop, include_frames=False)
+        self.obs = self.worker._last_obs
+
+    def _capture(self):
+        state = self.worker._pack_state()
+        state["actual_seed"] = self.worker.actual_seed
+        state["step_lim"] = self.worker._task_env.step_lim
+        state["drives"] = {
+            (side, joint.get_name()): (target, velocity)
+            for side, drives in state["drives"].items()
+            for joint, target, velocity in drives
+        }
+        return state
+
+    def _prepare_render(self, scenario, seed, state, **binding):
+        actual = state["actual_seed"]
+        if type(actual) is not int or actual - seed not in range(0, 64_000_000, 1_000_000):
+            raise ValueError("Invalid stable scene seed")
+        self._bind(scenario, seed, "autonomous", **binding)
+        self.adapter.validate_job({"scenario": scenario, "seed": actual, "start": "autonomous"})
+        self._reset(scenario, actual)
+        if self.worker.actual_seed != actual:
+            raise RuntimeError("Stable scene changed")
+
+    def _apply(self, state):
+        worker = self.worker
+        drives = worker._drives()
+        targets = state["drives"]
+        state["drives"] = {
+            side: [(j, *targets.pop((side, j.get_name()))) for j, _, _ in joints]
+            for side, joints in drives.items()
+        }
+        if targets or state["task"].keys() - worker._task_fields().keys():
+            raise ValueError("Unexpected RoboTwin state fields")
+        worker._task_env.step_lim = state["step_lim"]
+        worker._unpack_state(state, include_frames=False)
+        self.obs = worker._last_obs
+
     def _arms(self):
         # A closed jaw may have negative preload. UR5's finger axis runs in reverse.
         result = {}
@@ -121,7 +181,7 @@ class GenerateWorker(AutonomousWorker):
         return self.worker.rpc_physical_state()["state_hash"]
 
     def _frames(self):
-        self.obs = self.worker._extract_observation()
+        self.obs = self.worker._extract_observation(include_frames=True)
         return {
             f.camera: f.image_base64
             for f in self.obs.frames
@@ -147,7 +207,7 @@ class GenerateWorker(AutonomousWorker):
                 for c in cmds
             )
         t0 = worker._elapsed_s
-        result = worker.step(replace(batch, steps=(commands,)))
+        result = worker.step(replace(batch, steps=(commands,)), include_frames=False)
         self.obs = result.observation
         if result.execution_error:
             plans = result.info["plans"]
@@ -163,6 +223,7 @@ class GenerateWorker(AutonomousWorker):
         return round((worker._elapsed_s - t0) / env.scene.get_timestep())
 
     def close(self):
+        self._invalidate()
         if self.worker is not None:
             self.worker.close()
             self.worker = None

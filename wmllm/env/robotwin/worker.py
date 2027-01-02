@@ -36,6 +36,7 @@ from wmllm.api.types import (
     TaskSpec,
 )
 from wmllm.env.rpc.server import StdioJsonRpcServer, isolate_stdout_for_rpc
+from wmllm.env.state_codec import require_bool
 
 _GRIPPER_SCALE_MM = 44.0
 _CAMERA_ORDER = ("head_camera", "left_camera", "right_camera")
@@ -292,9 +293,12 @@ class RoboTwinWorkerBackend:
             if hasattr(self._cached_robot, side + "_mplib_planner"):
                 setattr(self._cached_robot, side + "_mplib_planner", None)
 
-    def _extract_observation(self) -> Observation:
+    def _extract_observation(self, *, include_frames: bool = True) -> Observation:
         assert self._task_env is not None
-        raw_obs = self._task_env.get_obs()
+        # Dynamic lighting consumes RNG during get_obs(), even for intermediate steps.
+        if getattr(self._task_env, "crazy_random_light", 0):
+            include_frames = True
+        raw_obs = self._task_env.get_obs() if include_frames else {}
         cam_dict = raw_obs.get("observation", {})
         frames: list[CameraFrame] = []
         for cam_key in _CAMERA_ORDER:
@@ -325,6 +329,13 @@ class RoboTwinWorkerBackend:
         joint_act = raw_obs.get("joint_action", {})
         arms: dict[str, ArmState] = {}
         for side in ("left", "right"):
+            if not include_frames:
+                robot = self._task_env.robot
+                endpose[f"{side}_endpose"] = self._task_env.get_arm_pose(side)
+                if not self._interactive:
+                    endpose[f"{side}_gripper"] = getattr(robot, f"get_{side}_gripper_val")()
+                    # Native jointState appends the gripper to the arm drive targets.
+                    joint_act[f"{side}_arm"] = getattr(robot, f"get_{side}_arm_jointState")()[:-1]
             if self._interactive:
                 pose7 = endpose[f"{side}_endpose"]
                 q_raw, carriage = _joint_readings(self._task_env.robot, side)
@@ -570,13 +581,33 @@ class RoboTwinWorkerBackend:
         """Pack exact SAPIEN 3.0 PhysX + robot state in-memory for mental-sim lookahead."""
         if self._task_env is None:
             raise RuntimeError("Cannot snapshot RoboTwin before reset()")
+        self._snap_seq += 1
+        snap_id = f"snap_{self._snap_seq}"
+        self._snapshots[snap_id] = self._pack_state()
+        return {"snapshot_id": snap_id}
+
+    def rpc_restore(self, snapshot_id: str, drop: bool = True, *, include_frames: bool = True) -> dict[str, Any]:
+        """Restore exact SAPIEN 3.0 PhysX + robot state after a lookahead trial."""
+        require_bool("include_frames", include_frames)
+        if self._task_env is None:
+            raise RuntimeError("Cannot restore RoboTwin before reset()")
+        snap = self._snapshots.pop(snapshot_id, None) if drop else self._snapshots.get(snapshot_id)
+        if snap is None:
+            raise KeyError(f"Unknown RoboTwin snapshot_id: {snapshot_id!r}")
+        self._unpack_state(snap, include_frames=include_frames)
+        if not drop:
+            from wmllm.eval.benchmarks.track_b.replay import state_digest
+
+            if state_digest(self._task_fields()) != state_digest(snap["task"]):
+                raise RuntimeError("restore_state_mismatch")
+        return {"restored": True, "privileged_state": self.privileged_state()}
+
+    def _pack_state(self):
         import numpy as np
 
         physx_blob = self._task_env.scene.physx_system.pack()
-        self._snap_seq += 1
-        snap_id = f"snap_{self._snap_seq}"
         robot = getattr(self._task_env, "robot", None)
-        self._snapshots[snap_id] = {
+        return {
             "physx": physx_blob,
             "task": deepcopy(self._task_fields()),
             "drives": self._drives() if robot is not None else {},
@@ -587,15 +618,8 @@ class RoboTwinWorkerBackend:
             "left_gripper_val": getattr(robot, "left_gripper_val", None) if robot else None,
             "right_gripper_val": getattr(robot, "right_gripper_val", None) if robot else None,
         }
-        return {"snapshot_id": snap_id}
 
-    def rpc_restore(self, snapshot_id: str, drop: bool = True) -> dict[str, Any]:
-        """Restore exact SAPIEN 3.0 PhysX + robot state after a lookahead trial."""
-        if self._task_env is None:
-            raise RuntimeError("Cannot restore RoboTwin before reset()")
-        snap = self._snapshots.pop(snapshot_id, None) if drop else self._snapshots.get(snapshot_id)
-        if snap is None:
-            raise KeyError(f"Unknown RoboTwin snapshot_id: {snapshot_id!r}")
+    def _unpack_state(self, snap, *, include_frames):
         self._task_env.scene.physx_system.unpack(snap["physx"])
         self._elapsed_s = snap["elapsed_s"]
         self._task_env.take_action_cnt = int(snap["take_action_cnt"])
@@ -619,15 +643,9 @@ class RoboTwinWorkerBackend:
         vars(self._task_env).update(deepcopy(snap["task"]))
         random.setstate(snap["rng"][0])
         np.random.set_state(snap["rng"][1])
-        self._extract_observation()
-        if not drop:
-            from wmllm.eval.benchmarks.track_b.replay import state_digest
+        self._extract_observation(include_frames=include_frames)
 
-            if state_digest(self._task_fields()) != state_digest(snap["task"]):
-                raise RuntimeError("restore_state_mismatch")
-        return {"restored": True, "privileged_state": self.privileged_state()}
-
-    def step(self, action: ActionBatch | ActionChunk) -> StepOutcome:
+    def step(self, action: ActionBatch | ActionChunk, *, include_frames: bool = True) -> StepOutcome:
         import numpy as np
 
         if self._task_env is None or self._last_obs is None:
@@ -652,7 +670,7 @@ class RoboTwinWorkerBackend:
                     if self._eval_success or self._task_env.take_action_cnt >= self._task_env.step_lim:
                         break
                     if index and batch.protocol_id == EefDeltaProtocol.protocol_id:
-                        measured = self._extract_observation().arms
+                        measured = self._extract_observation(include_frames=False).arms
                         curr_left, curr_right = measured["left"], measured["right"]
                     curr_left = compose_arm_step(curr_left, step_cmds.get("left", ()))
                     curr_right = compose_arm_step(curr_right, step_cmds.get("right", ()))
@@ -745,7 +763,7 @@ class RoboTwinWorkerBackend:
             for _ in range(count):
                 scene.step()
             self._elapsed_s += count * dt
-        obs = self._extract_observation()
+        obs = self._extract_observation(include_frames=include_frames)
         if not self._interactive or getattr(self, "_takeover", False):
             self._eval_success = self._eval_success or bool(self._task_env.check_success())
         step_cnt = int(self._task_env.take_action_cnt)

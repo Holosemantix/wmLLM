@@ -1,5 +1,6 @@
 """Train-only PiPER collection with measured full openings and the retail judge."""
 
+from copy import deepcopy
 from dataclasses import replace
 
 from wmllm.dataset.cot.sim_adapters import get_sim_adapter
@@ -52,13 +53,53 @@ class GenerateWorker(AutonomousWorker):
         worker.reset(
             replace(
                 task,
-                init_kwargs={**task.init_kwargs, "views": list(self.adapter.cameras)},
+                init_kwargs={**task.init_kwargs, "views": []},
             )
         )
         return layout
 
     def _hash(self):
         return self.worker.rpc_physical_state()["state_hash"]
+
+    _inputs = (
+        "qpos", "qvel", "act", "ctrl", "qacc_warmstart", "qfrc_applied", "xfrc_applied",
+        "eq_active", "mocap_pos", "mocap_quat", "userdata", "plugin_state",
+    )
+
+    def _capture(self):
+        b = self.worker.env._bundle
+        return {
+            "time": b.data.time,
+            "poses": {k: getattr(b.data, k).copy() for k in self._poses},
+            "inputs": {k: getattr(b.data, k).copy() for k in self._inputs if hasattr(b.data, k)},
+            "friction": b.model.geom_friction.copy(),
+            "episode": deepcopy(self.worker._episode_state()),
+        }
+
+    def _apply(self, state):
+        import mujoco
+
+        worker = self.worker
+        env = worker.env
+        b = env._bundle
+        b.model.geom_friction[:] = state["friction"]
+        b.data.time = state["time"]
+        for name in self._inputs:
+            if hasattr(b.data, name):
+                getattr(b.data, name)[:] = state["inputs"][name]
+        mujoco.mj_forward(b.model, b.data)
+        b.data.qacc_warmstart[:] = state["inputs"]["qacc_warmstart"]
+        for name in self._poses:
+            getattr(b.data, name)[:] = state["poses"][name]
+        episode = deepcopy(state["episode"])
+        if episode["fields"].keys() != worker._episode_state()["fields"].keys():
+            raise ValueError("Unexpected PiPER episode fields")
+        vars(env).update(episode["fields"])
+        env._fidelity._grip_state = episode["grip"]
+        env._rng.bit_generator.state = episode["rng"]
+        worker.command, worker.result = episode["command"], episode["result"]
+        worker.max_steps, worker.judge = episode["max_steps"], episode["judge"]
+        worker.obs = env._make_obs()
 
     def _arms(self):
         return {s: self.worker._arm(s) for s in self.adapter.arms}
@@ -101,6 +142,7 @@ class GenerateWorker(AutonomousWorker):
         return round((bundle.data.time - t0) / bundle.model.opt.timestep)
 
     def close(self):
+        self._invalidate()
         if self.worker is not None:
             self.worker.close()
             self.worker = None

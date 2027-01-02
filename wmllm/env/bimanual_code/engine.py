@@ -105,6 +105,15 @@ from wmllm.api.types import (
     workspace_zone_from_pos_cm,
 )
 
+_INTEGRATION_INPUTS = (
+    "qfrc_applied",
+    "xfrc_applied",
+    "mocap_pos",
+    "mocap_quat",
+    "eq_active",
+    "userdata",
+    "plugin_state",
+)
 CAMERA_ORDER: tuple[str, ...] = ("cam_high", "cam_low", "cam_left_wrist", "cam_right_wrist")
 RELEASE_MM = 24.0
 CAMERA_FOVY_DEG: dict[str, str] = {
@@ -1165,15 +1174,7 @@ class HeadlessTrossenEngine:
     def canonical_snapshot(self) -> dict[str, Any]:
         """Extend the ordinary restore point with live MuJoCo inputs for exact verification."""
         snapshot = self.snapshot()
-        for name in (
-            "qfrc_applied",
-            "xfrc_applied",
-            "mocap_pos",
-            "mocap_quat",
-            "eq_active",
-            "userdata",
-            "plugin_state",
-        ):
+        for name in _INTEGRATION_INPUTS:
             array = getattr(self.data, name, None)
             if array is not None and array.size:
                 snapshot[name] = array.copy()
@@ -1272,6 +1273,12 @@ class HeadlessTrossenEngine:
         if "home_rot_mat" in snap:
             self._home_rot_mat = {k: np.array(v, dtype=np.float64) for k, v in snap["home_rot_mat"].items()}
         self._set_servo_profile(high_precision=self._track_orientation)
+        for name in _INTEGRATION_INPUTS:
+            if name in snap:
+                getattr(self.data, name)[:] = snap[name]
+        for name in ("actuator_gainprm", "actuator_biasprm"):
+            if name in snap:
+                getattr(self.model, name)[:] = snap[name]
         self.step_count = int(snap["step_count"])
         mujoco.mj_forward(self.model, self.data)
         if "commanded_arms_exact" in snap and isinstance(snap["commanded_arms_exact"], dict):

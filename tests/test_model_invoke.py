@@ -1139,7 +1139,13 @@ for raw in sys.stdin:
             print(json.dumps({"jsonrpc": "2.0", "method": "warning", "params": {"threadId": tid, "message": "Falling back from WebSockets to HTTPS transport"}}), flush=True)
             print(json.dumps({"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed", "items": [{"id": "m1", "type": "agentMessage", "text": "{\\"summary\\":\\"ok\\",\\"grasped\\":true}"}]}}}), flush=True)
             continue
-        if mode == "failed_final_turn":
+        if mode == "routing_warning":
+            print(json.dumps({"method": "warning", "params": {"message": "workspace routing discovery failed"}}), flush=True)
+        if mode in ("routing_error", "routing_failed_turn"):
+            print(json.dumps({"method": "error", "params": {
+                "threadId": tid, "turnId": turn_id, "error": {"message": "workspace routing discovery failed"},
+            }}), flush=True)
+        if mode in ("failed_final_turn", "routing_failed_turn"):
             print(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"turn": {"id": turn_id, "items": [], "status": "inProgress"}}}), flush=True)
             print(json.dumps({"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "failed", "error": "upstream sk-leak99999999", "items": []}}}), flush=True)
             continue
@@ -1174,6 +1180,14 @@ for raw in sys.stdin:
             continue
         if mode == "reconnect":
             print(json.dumps({"jsonrpc": "2.0", "method": "error", "params": {"threadId": tid, "message": "Reconnecting... 1/5"}}), flush=True)
+        notices = []
+        if mode in ("routing_item", "routing_final_item"):
+            notices.append({"id": "e1", "type": "error", "message": "workspace routing discovery failed"})
+            if mode == "routing_item":
+                for method in ("item/started", "item/updated", "item/completed"):
+                    print(json.dumps({"method": method, "params": {
+                        "threadId": tid, "turnId": turn_id, "item": notices[0],
+                    }}), flush=True)
         n_imgs = sum(1 for x in params["input"] if x.get("type") == "image")
         details = [x.get("detail") for x in params["input"] if x.get("type") == "image"]
         ans = json.dumps({"summary": f"ok_{n_imgs}_imgs_{details[0] if details else 'none'}", "grasped": True})
@@ -1209,7 +1223,7 @@ for raw in sys.stdin:
                 "turn": {
                     "id": turn_id,
                     "status": "completed",
-                    "items": [{"id": "m1", "type": "agentMessage", "text": ans}],
+                    "items": [*notices, {"id": "m1", "type": "agentMessage", "text": ans}],
                 },
             },
         }), flush=True)
@@ -1250,6 +1264,85 @@ def test_codex_app_server_early_notifications_stderr_drain_and_turn_isolation(
             assert res.data == {"summary": "ok_2_imgs_high", "grasped": True}
             assert res.usage.input_tokens == 310
             assert res.usage.uncached_input_tokens == 246
+
+
+@pytest.mark.parametrize(
+    "mode,match",
+    [
+        ("routing_warning", "workspace routing discovery failed"),
+        ("routing_error", "workspace routing discovery failed"),
+        ("routing_item", "Unexpected tool/action item started"),
+        ("routing_final_item", "Unexpected tool/action item in single_call turn"),
+    ],
+)
+def test_codex_app_server_routing_notice(tmp_path: Path, mode: str, match: str) -> None:
+    stub = _write_mock_app_server_script(tmp_path / "mock_app_server.py")
+    command = (sys.executable, str(stub), mode)
+    req = InvokeRequest(
+        messages=[{"role": "user", "content": "hi"}], schema=SAMPLE_SCHEMA
+    )
+    with (
+        CodexAppServerInvoker(command=command) as invoker,
+        pytest.raises(RuntimeError, match=match),
+    ):
+        invoker.invoke(req)
+    with CodexAppServerInvoker(
+        command=command, allow_transport_reconnects=True
+    ) as invoker:
+        result = invoker.invoke(req)
+        assert result.data == {"summary": "ok_0_imgs_none", "grasped": True}
+        assert result.reconnects == result.attempts == 1
+
+
+def test_codex_app_server_routing_notice_does_not_hide_failed_turn(
+    tmp_path: Path,
+) -> None:
+    stub = _write_mock_app_server_script(tmp_path / "mock_app_server.py")
+    with (
+        CodexAppServerInvoker(
+            command=(sys.executable, str(stub), "routing_failed_turn"),
+            allow_transport_reconnects=True,
+        ) as invoker,
+        pytest.raises(RuntimeError, match="turn ended with status=.*failed"),
+    ):
+        invoker.invoke(InvokeRequest(messages=[{"role": "user", "content": "hi"}]))
+
+
+@pytest.mark.parametrize("notice", ["error", "item.completed", "final", "both"])
+def test_codex_exec_routing_notice(notice: str) -> None:
+    from wmllm.agent.backends.invoke import _parse_codex_exec_jsonl
+
+    error = {"type": "error", "message": "workspace routing discovery timed out"}
+    items = [{"type": "agent_message", "text": "ok"}]
+    events = [{"type": "turn.started"}]
+    if notice in ("final", "both"):
+        items.insert(0, error)
+    if notice == "error":
+        events.append(error)
+    elif notice in ("item.completed", "both"):
+        events.append({"type": "item.completed", "item": error})
+    events.append(
+        {
+            "type": "turn.completed",
+            "items": items,
+            "usage": {"input_tokens": 10, "output_tokens": 1},
+        }
+    )
+
+    def parse(allow: bool) -> InvokeResult:
+        return _parse_codex_exec_jsonl(
+            "\n".join(map(json.dumps, events)),
+            mode="single_call",
+            backend="codex_exec",
+            schema=None,
+            latency_s=0,
+            allow_reconnects=allow,
+        )
+
+    with pytest.raises(RuntimeError, match="workspace routing discovery"):
+        parse(False)
+    result = parse(True)
+    assert result.text == "ok" and result.reconnects == 1
 
 
 def test_codex_app_server_strict_reconnect_timeout_init_recovery_and_param_guard(

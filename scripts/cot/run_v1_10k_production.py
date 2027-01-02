@@ -4,6 +4,7 @@ import argparse
 import fcntl
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -90,6 +91,15 @@ def save(root, state):
     tmp.replace(root / "production_status.json")
 
 
+def _archive_attempt(dest, target):
+    try:
+        dest.rename(target)
+    except OSError:
+        # Shared mounts may deny cross-directory rename or metadata updates.
+        shutil.copytree(dest, target, copy_function=shutil.copyfile)
+        shutil.rmtree(dest)
+
+
 def collect(root, shard, state, threshold, **schedule):
     dest = root / "runs" / shard["id"]
     dest.parent.mkdir(exist_ok=True)
@@ -114,7 +124,7 @@ def collect(root, shard, state, threshold, **schedule):
     previous = root / "attempts" / shard["id"]
     if dest.exists():
         previous.mkdir(parents=True, exist_ok=True)
-        dest.rename(previous / str(time.time_ns()))
+        _archive_attempt(dest, previous / str(time.time_ns()))
     for attempt in sorted(previous.glob("*"), reverse=True):
         if (attempt / "responses").is_dir():
             command.extend(["--resume-from", str(attempt)])

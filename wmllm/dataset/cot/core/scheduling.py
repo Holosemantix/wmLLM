@@ -38,7 +38,8 @@ def failure_signal(exc):
         isinstance(exc, ConnectionError)
         or timed_out(exc)
         or re.search(
-            r"HTTP (?:transport error|50[234])\b|\breconnecting\b|connection reset",
+            r"HTTP (?:transport error|50[234])\b|\breconnecting\b|connection reset"
+            r"|workspace routing discovery|falling back from websockets",
             str(exc),
             re.IGNORECASE,
         )
@@ -50,7 +51,9 @@ def failure_signal(exc):
 class InvokerPool:
     """One lease per live call. Replay and queued work use no budget reservations."""
 
-    def __init__(self, first, factory, *, slots, initial_slots, gap):
+    def __init__(
+        self, first, factory, *, slots, initial_slots, gap, throttle_on_reconnect: bool = True
+    ):
         require(
             1 <= initial_slots <= slots and 0 <= gap < float("inf"),
             "Invalid pool limits",
@@ -61,6 +64,7 @@ class InvokerPool:
         self.limit = initial_slots
         self.adaptive = initial_slots < slots
         self.gap = gap
+        self.throttle_on_reconnect = throttle_on_reconnect
         self._condition = threading.Condition()
         self._idle = [first]
         self._queue = deque()
@@ -68,6 +72,7 @@ class InvokerPool:
         self._caps = {}
         self._successes = Counter()
         self._cuts = Counter()
+        self._last_cut_at = -float("inf")
         self._active = 0
         self._next_start = 0.0
         self._stopped = False
@@ -160,14 +165,26 @@ class InvokerPool:
                 self._queue.remove(ticket)
                 self._condition.notify_all()
 
+    def _backoff(self, cap, signal):
+        if self.throttle_on_reconnect or signal == "throttled":
+            return max(1, cap // 2)
+        # Concurrent failures across request classes can share one tunnel outage.
+        floor = 4 if self.slots >= 8 else 1
+        now = time.monotonic()
+        if cap <= floor or now - self._last_cut_at < 5:
+            return cap
+        self._last_cut_at = now
+        return max(floor, cap // 2)
+
     def _adjust(self, signal, kind):
         if kind != "unclassified":
             if signal == "transient":
                 self._successes[kind] = 0
                 self._healthy = 0
                 cap = self._capacity(kind)
-                if cap > 1:
-                    self._caps[kind] = max(1, cap // 2)
+                reduced = self._backoff(cap, signal)
+                if reduced < cap:
+                    self._caps[kind] = reduced
                     self._cuts[kind] += 1
                 return
             if signal == "ok" and kind in self._caps:
@@ -192,8 +209,9 @@ class InvokerPool:
         self._transient += 1
         if signal == "throttled" or self._transient >= 2:
             self._transient = 0
-            if self.limit > 1:
-                self.limit = max(1, self.limit // 2)
+            reduced = self._backoff(self.limit, signal)
+            if reduced < self.limit:
+                self.limit = reduced
                 self._decreases += 1
             if signal == "throttled":
                 self._next_start = max(self._next_start, time.monotonic() + 1)
@@ -211,7 +229,11 @@ class InvokerPool:
         signal = None
         try:
             result = invoke(client)
-            signal = "transient" if getattr(result, "reconnects", 0) else "ok"
+            signal = (
+                "transient"
+                if self.throttle_on_reconnect and getattr(result, "reconnects", 0)
+                else "ok"
+            )
             return result
         except BudgetExceededError as exc:
             self.stop(exc)

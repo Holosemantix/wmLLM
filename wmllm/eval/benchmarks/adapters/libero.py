@@ -259,12 +259,14 @@ def task_data(protocol, key):
     return task, checked(benchmark, i)
 
 
-def create_env(task, seed):
+def create_env(task, seed, *, use_camera_obs: bool = True):
     from libero.libero import get_libero_path
     from libero.libero.envs import OffScreenRenderEnv
 
     file = os.path.join(get_libero_path("bddl_files"), task.problem_folder, task.bddl_file)
-    env = OffScreenRenderEnv(bddl_file_name=str(file), camera_heights=256, camera_widths=256)
+    env = OffScreenRenderEnv(
+        bddl_file_name=str(file), camera_heights=256, camera_widths=256, use_camera_obs=use_camera_obs
+    )
     try:
         env.seed(seed)
         env.reset()

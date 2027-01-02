@@ -2163,6 +2163,14 @@ class HttpSingleCallInvoker:
         )
 
 
+def _is_transient_reconnect_notice(msg: str) -> bool:
+    return (
+        "Reconnecting" in msg
+        or "Falling back from WebSockets" in msg
+        or "workspace routing discovery" in msg
+    )
+
+
 class CodexAppServerInvoker:
     """Keyless persistent single-call invoker using `codex app-server` + `isolatedDynamicTools`."""
 
@@ -2174,7 +2182,7 @@ class CodexAppServerInvoker:
         *,
         default_model: str = "gpt-6.3-astra",
         default_effort: str | None = None,
-        command: Sequence[str] = ("codex", "app-server"),
+        command: Sequence[str] = ("codex", "app-server", "--disable", "apps"),
         gate: RateGate | None = None,
         allow_transport_reconnects: bool = False,
     ) -> None:
@@ -2510,10 +2518,7 @@ class CodexAppServerInvoker:
                     or params.get("summary")
                     or ""
                 )
-                is_transient = (
-                    "Reconnecting" in err_msg
-                    or "Falling back from WebSockets" in err_msg
-                )
+                is_transient = _is_transient_reconnect_notice(err_msg)
                 if method in ("warning", "configWarning") and not is_transient:
                     return
                 if is_transient and self.allow_transport_reconnects:
@@ -2656,6 +2661,7 @@ class CodexAppServerInvoker:
                 streamed_messages: list[str] = []
                 streamed_reasoning: list[str] = []
                 reconnects = 0
+                streamed_reconnect_items = 0
                 completed_turn: dict[str, Any] | None = None
 
                 def _record_agent_msg_id(item_obj: dict[str, Any]) -> None:
@@ -2851,13 +2857,11 @@ class CodexAppServerInvoker:
                         elif (
                             itype == "error"
                             and self.allow_transport_reconnects
-                            and (
-                                "Falling back from WebSockets"
-                                in str(item.get("message") or "")
-                                or "Reconnecting" in str(item.get("message") or "")
+                            and _is_transient_reconnect_notice(
+                                str(item.get("message") or "")
                             )
                         ):
-                            reconnects += 1
+                            streamed_reconnect_items += 1
                         elif itype not in ("userMessage", "hookPrompt"):
                             raise RuntimeError(
                                 f"Unexpected non-message item in single_call: {_redact_repr(itype)}"
@@ -2876,10 +2880,8 @@ class CodexAppServerInvoker:
                         if (
                             itype == "error"
                             and self.allow_transport_reconnects
-                            and (
-                                "Falling back from WebSockets"
-                                in str(item.get("message") or "")
-                                or "Reconnecting" in str(item.get("message") or "")
+                            and _is_transient_reconnect_notice(
+                                str(item.get("message") or "")
                             )
                         ):
                             continue
@@ -2998,10 +3000,7 @@ class CodexAppServerInvoker:
                             or params.get("summary")
                             or ""
                         )
-                        is_transient = (
-                            "Reconnecting" in err_msg
-                            or "Falling back from WebSockets" in err_msg
-                        )
+                        is_transient = _is_transient_reconnect_notice(err_msg)
                         if is_transient and self.allow_transport_reconnects:
                             reconnects += 1
                             continue
@@ -3027,6 +3026,7 @@ class CodexAppServerInvoker:
                     )
                 turn_texts: list[str] = []
                 turn_reasonings: list[str] = []
+                final_reconnect_items = 0
                 for item in raw_turn_items or ():
                     if not isinstance(item, dict):
                         raise TypeError(
@@ -3044,18 +3044,18 @@ class CodexAppServerInvoker:
                     elif (
                         itype == "error"
                         and self.allow_transport_reconnects
-                        and (
-                            "Falling back from WebSockets"
-                            in str(item.get("message") or "")
-                            or "Reconnecting" in str(item.get("message") or "")
+                        and _is_transient_reconnect_notice(
+                            str(item.get("message") or "")
                         )
                     ):
-                        continue
+                        final_reconnect_items += 1
                     elif itype not in ("userMessage", "hookPrompt"):
                         raise RuntimeError(
                             f"Unexpected tool/action item in single_call turn: {_redact_repr(itype)}"
                         )
 
+                # The completed turn can repeat items already emitted on the stream.
+                reconnects += max(streamed_reconnect_items, final_reconnect_items)
                 if len(streamed_messages) > 1 or len(turn_texts) > 1:
                     raise RuntimeError(
                         "Codex single_call emitted multiple agentMessage items "
@@ -3384,6 +3384,7 @@ def _parse_codex_exec_jsonl(
     turns_started = 0
     turns_completed = 0
     reconnects = 0
+    reconnect_items = 0
     turn_usages: list[TokenUsage] = []
     messages: list[str] = []
     agent_message_id: str | None = None
@@ -3509,6 +3510,7 @@ def _parse_codex_exec_jsonl(
                         )
                     continue
                 turn_msgs: list[str] = []
+                final_reconnect_items = 0
                 for f_item in final_items:
                     if not isinstance(f_item, dict):
                         if mode == "single_call":
@@ -3522,11 +3524,9 @@ def _parse_codex_exec_jsonl(
                         turn_msgs.append(str(f_item.get("text") or ""))
                     elif f_type == "error":
                         f_msg = str(f_item.get("message") or "")
-                        is_transient_f = (
-                            "Falling back from WebSockets" in f_msg
-                            or "Reconnecting" in f_msg
-                        )
+                        is_transient_f = _is_transient_reconnect_notice(f_msg)
                         if is_transient_f and allow_reconnects:
+                            final_reconnect_items += 1
                             continue
                         if f_item.get("severity") == "warning" and not is_transient_f:
                             continue
@@ -3544,6 +3544,7 @@ def _parse_codex_exec_jsonl(
                         raise RuntimeError(
                             f"Non-answer final item {_redact_repr(f_type)} rejected in single_call ({backend})"
                         )
+                reconnect_items = max(reconnect_items, final_reconnect_items)
                 if mode == "single_call":
                     if len(turn_msgs) > 1:
                         raise RuntimeError(
@@ -3555,13 +3556,15 @@ def _parse_codex_exec_jsonl(
                         )
                     if turn_msgs and not messages:
                         messages.extend(turn_msgs)
+            reconnects += reconnect_items
+            reconnect_items = 0
         elif etype == "turn.failed":
             raise RuntimeError(
                 f"{backend} reported turn.failed: {_redact_text(str(event.get('error')))}"
             )
         elif etype == "error":
             msg = str(event.get("message") or "")
-            if "Reconnecting" in msg and allow_reconnects:
+            if _is_transient_reconnect_notice(msg) and allow_reconnects:
                 reconnects += 1
                 continue
             raise RuntimeError(f"{backend} stream error: {_redact_text(msg)}")
@@ -3581,11 +3584,9 @@ def _parse_codex_exec_jsonl(
                     reasonings.append(str(item["text"]))
             elif itype == "error":
                 e_msg = str(item.get("message") or "")
-                is_transient_e = (
-                    "Falling back from WebSockets" in e_msg or "Reconnecting" in e_msg
-                )
+                is_transient_e = _is_transient_reconnect_notice(e_msg)
                 if is_transient_e and allow_reconnects:
-                    reconnects += 1
+                    reconnect_items += 1
                 elif item.get("severity") == "warning" and not is_transient_e:
                     continue
                 elif mode == "single_call":
@@ -3608,9 +3609,7 @@ def _parse_codex_exec_jsonl(
             itype = item.get("type")
             if itype == "error":
                 e_msg = str(item.get("message") or "")
-                is_transient_s = (
-                    "Falling back from WebSockets" in e_msg or "Reconnecting" in e_msg
-                )
+                is_transient_s = _is_transient_reconnect_notice(e_msg)
                 if (is_transient_s and allow_reconnects) or (
                     item.get("severity") == "warning" and not is_transient_s
                 ):
@@ -3656,7 +3655,7 @@ def _parse_codex_exec_jsonl(
         mode=mode,
         request_id=thread_id,
         tool_calls=tuple(tool_calls),
-        reconnects=reconnects,
+        reconnects=reconnects + reconnect_items,
     )
 
 

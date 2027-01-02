@@ -989,6 +989,34 @@ def test_collect_unmetered_retry_only_once():
     assert tracker.unmetered_penalty_tokens == 30000 and tracker.live_total_tokens == 0
 
 
+def test_pool_recovered_transport_and_real_failures():
+    from contextlib import ExitStack
+    from unittest.mock import Mock
+
+    request = SimpleNamespace(messages=[], schema={}, frames=[])
+    recovered = SimpleNamespace(reconnects=1)
+    client = SimpleNamespace(backend="local", mode="single_call", invoke=Mock(return_value=recovered))
+    default = generate.InvokerPool(client, lambda: client, slots=8, initial_slots=4, gap=0)
+    assert default.invoke(request) is recovered
+    assert default.current()["class_limits"] == {"light": 2, "normal": 4, "heavy": 4}
+
+    options = dict(generate.DEFAULTS, model="local", slots=8, initial_slots=1, allow_transport_reconnects=True)
+    with ExitStack() as stack:
+        pool, _ = generate._invoker_pool(options, lambda *a, **kw: client, stack)
+        for _ in range(3):
+            assert pool.invoke(request) is recovered
+        assert pool.limit == 5 and pool.stats()["slot_increases"] == 1
+        assert pool.stats()["class_decreases"] == {}
+        client.invoke.side_effect = [TimeoutError("timeout"), RuntimeError("HTTP 429")]
+        with pytest.raises(generate.ModelUnavailable, match="timeout"):
+            pool.invoke(request)
+        assert pool.limit == 5
+        assert pool.current()["class_limits"] == {"light": 4, "normal": 5, "heavy": 5}
+        with pytest.raises(generate.ModelUnavailable, match="429"):
+            pool.invoke(request)
+        assert pool.limit == 2 and pool.stats()["slot_decreases"] == 1
+
+
 @pytest.mark.parametrize("failures,reconnect", [(2, True), (3, True), (1, False)])
 def test_adaptive_transport_retry_accounting(monkeypatch, tmp_path, failures, reconnect):
     from unittest.mock import Mock
@@ -1290,6 +1318,62 @@ def test_collect_cli_resume_from(tmp_path, monkeypatch):
     prepare.assert_called_with({"resume_from": "previous"})
 
 
+def test_server_max_calls_precedence_and_cli_validation(tmp_path, monkeypatch):
+    job = {"scenario": "hold_and_pull", "seed": 61004, "start": "autonomous", "request_mode": "actions"}
+    step = {"op": "generate", "model": "codex:gpt-6.3-astra", "jobs": [job]}
+    recipe = tmp_path / "recipe.json"
+    captured = {}
+    monkeypatch.setattr(generate, "_preflight", lambda options: ["a" * 64])
+    monkeypatch.setattr(generate, "execute", lambda options, *a, **kw: captured.update(options))
+    args = ["collect", "--recipe", str(recipe), "--out", str(tmp_path)]
+    recipe.write_text(json.dumps({"steps": [step]}))
+    generate.main(args)
+    assert captured["server_max_calls"] == 6
+    args += ["--concurrency-profile", "batch"]
+    generate.main(args)
+    assert captured["server_max_calls"] == 512
+    recipe.write_text(json.dumps({"steps": [dict(step, server_max_calls=17)]}))
+    generate.main(args)
+    assert captured["server_max_calls"] == 17
+    generate.main(args + ["--server-max-calls", "1024"])
+    assert captured["server_max_calls"] == 1024
+    for value in ("0", "-1"):
+        with pytest.raises(SystemExit) as error:
+            generate.main(args + ["--server-max-calls", value])
+        assert error.value.code == 2
+
+
+@pytest.mark.parametrize("stage", ["replay", "export", "report"])
+def test_offline_cli_rejects_schedule(stage, tmp_path, capsys):
+    for flag in ("--slots", "--initial-slots", "--server-max-calls", "--workers"):
+        with pytest.raises(SystemExit) as error:
+            generate.main([stage, "--source", str(tmp_path), "--preview", flag, "2"])
+        assert error.value.code == 2
+        assert "Scheduling overrides" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("devices,workers,initial", [(None, 9, 8), ("0,1", 18, 8), ("0,1,2,3,4,5", 48, 8)])
+def test_robotwin_batch_capacity(devices, workers, initial, monkeypatch):
+    from wmllm.dataset.cot.problem_bank import ALOHA, MODEL
+
+    monkeypatch.delenv("WM_SIM_GPUS", raising=False)
+    job = {"scenario": "handover_block", "seed": 63001, "start": "autonomous", "request_mode": "action"}
+    fields = dict(model=MODEL, env_id="robotwin", jobs=[job], **ALOHA)
+    overrides = {"concurrency_profile": "batch"}
+    if devices:
+        overrides["sim_gpus"] = devices
+    options = generate.prepare(fields, preflight=False, **overrides)
+    assert (options["workers"], options["slots"], options["initial_slots"]) == (workers, 24, initial)
+    client = SimpleNamespace(backend="local", mode="single_call")
+    for slots in (1, 2):
+        options = generate.prepare(fields, preflight=False, slots=slots, **overrides)
+        assert options["initial_slots"] == 1
+        pool = generate.InvokerPool(
+            client, lambda: client, slots=options["slots"], initial_slots=options["initial_slots"], gap=0
+        )
+        assert pool.adaptive == (slots > 1)
+
+
 def test_robotwin_batch_resume_reuses_all_responses(tmp_path, monkeypatch):
     import threading
     from collections import Counter
@@ -1323,7 +1407,7 @@ def test_robotwin_batch_resume_reuses_all_responses(tmp_path, monkeypatch):
         return SimpleNamespace(_call=layouts, close=lambda: None)
 
     def episode(env, options, job, layout, checkpoint, tracker):
-        if options["workers"] == 18:
+        if options["workers"] > 1:
             barrier.wait()
         profile = generate.adapter_for(options)
         obs = dict(_observation(), frames={camera: "ZmFrZQ==" for camera in profile.cameras})
@@ -1356,7 +1440,8 @@ def test_robotwin_batch_resume_reuses_all_responses(tmp_path, monkeypatch):
     assert devices[:18] == ["0", "1", "7"] * 6
     assert Counter(devices[18:]) == {"0": 6, "1": 6, "7": 6}
     settings = json.loads((resumed / "manifest.json").read_bytes())["settings"]
-    assert (settings["workers"], settings["slots"], settings["initial_slots"]) == (18, 24, 8)
+    assert (settings["workers"], settings["slots"], settings["initial_slots"]) == (27, 24, 8)
+    assert settings["server_max_calls"] == 512
     assert "sim_gpus" not in settings and "concurrency_profile" not in settings
     old = list(generate.iter_jsonl(original / "turns.jsonl"))
     new = list(generate.iter_jsonl(resumed / "turns.jsonl"))
@@ -1778,8 +1863,9 @@ def test_rethink_cli_budget_and_failed_run_sampling(tmp_path, monkeypatch):
     options = {}
     monkeypatch.setattr(generate, "execute", lambda opts, *a, **kw: options.update(opts))
     args = ["rethink", "--model", "codex:gpt-6.3-astra", "--source", str(tmp_path), "--out", str(tmp_path)]
-    generate.main(args + ["--max-calls", "2", "--max-total-tokens", "1234"])
+    generate.main(args + ["--max-calls", "2", "--max-total-tokens", "1234", "--server-max-calls", "32"])
     assert (options["max_calls"], options["max_total_tokens"]) == (2, 1234)
+    assert options["server_max_calls"] == 32
     options.clear()
     generate.main(args)
     monkeypatch.setattr(audit, "revision_source", lambda source: ({}, []))

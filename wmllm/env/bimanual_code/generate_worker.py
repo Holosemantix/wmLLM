@@ -25,6 +25,8 @@ from wmllm.env.bimanual_code.continuation import (
     repair_goal,
 )
 from wmllm.env.bimanual_code.env import layout_key
+from wmllm.env.libero._generation import StatefulWorker, _stalled
+from wmllm.env.state_codec import require_bool
 
 
 def _state(arms):
@@ -40,31 +42,14 @@ def _state(arms):
     return data
 
 
-def _stalled(before, target, after, action):
-    """Detect a significant command with no progress. A loaded clamp can remain shut."""
-    failed = []
-    for part, fields in action.items():
-        for key, delta in fields.items():
-            if key == "width" and delta < 0:
-                continue
-            angular = key in ("roll", "pitch", "yaw")
-            threshold = 0.1 if angular else 0.5
-            if abs(delta) < threshold:
-                continue
-            error = target[part][key] - after[part][key]
-            if angular:
-                error = math.remainder(error, math.tau)
-            if abs(error) >= 0.95 * abs(delta) and abs(after[part][key] - before[part][key]) < threshold / 5:
-                failed.append(part.split("_")[0])
-    return sorted(set(failed))
-
-
-class GenerateWorker:
+class GenerateWorker(StatefulWorker):
     def __init__(self):
+        super().__init__()
         self.engine = None
         self.protocol = EefDeltaProtocol(action_mode="actions", include_subtask=False, max_steps_per_turn=24)
 
     def close(self):
+        self._invalidate()
         if self.engine is not None:
             self.engine.close()
             self.engine = None
@@ -82,24 +67,54 @@ class GenerateWorker:
             physics_profile="assisted_v1",
         )
         self.pair = None
-        self.suffix = None
+        self.suffix = self.suffix_origins = None
         state = self.engine.build_world_state().to_dict()
         return sha256_hex(canonical_json(layout_key(scenario, state)))
 
     def rpc_layouts(self, *, scenario, seeds):
+        self._invalidate()
         return {str(seed): self._reset(scenario, seed) for seed in seeds}
 
-    def _observe(self):
-        engine = self.engine
-        digest = engine.state_hash()
-        frames = {f.camera: f.image_base64 for f in engine.render_cameras()}
-        if digest != engine.state_hash():
-            raise RuntimeError("Rendering changed physical state")
-        return {"state": _state(engine.arm_states()), "frames": frames, "state_hash": digest}
+    def _hash(self):
+        return self.engine.state_hash()
 
-    def rpc_start(self, *, scenario, seed, start="autonomous", checkpoint=None, intervention=None):
+    def _measurement(self):
+        return _state(self.engine.arm_states())
+
+    def _frames(self):
+        return {f.camera: f.image_base64 for f in self.engine.render_cameras()}
+
+    @property
+    def _cameras(self):
+        from .engine import CAMERA_ORDER
+
+        return CAMERA_ORDER
+
+    def _capture(self):
+        return self.engine.canonical_snapshot()
+
+    def _apply(self, state):
+        self.engine.restore(state)
+
+    def _snapshot(self):
+        return self._capture(), deepcopy((self.pair, self.suffix, self.suffix_origins))
+
+    def _restore(self, payload, drop):
+        state, recovery = payload
+        self._apply(state)
+        self.pair, self.suffix, self.suffix_origins = deepcopy(recovery)
+
+    def _prepare_render(self, scenario, seed, state):
+        self._reset(scenario, seed)
+
+    def rpc_start(
+        self, *, scenario, seed, start="autonomous", checkpoint=None, intervention=None,
+        observe=True, capture_states=False,
+    ):
         from .scenarios import get_scenario_adapter
 
+        self._invalidate()
+        self._check_flags(observe, capture_states)
         if start not in STARTS:
             raise ValueError("Unknown start")
         layout = self._reset(scenario, seed)
@@ -123,24 +138,26 @@ class GenerateWorker:
             injected = self._execute([{"left_gripper": {"width": 8.8}}], final=False)
             if injected["feedback"]["status"] != "error" or initial != engine.state_hash():
                 raise RuntimeError("Expected atomic physical rejection")
+        self.active = True
         return {
+            **self._initial_state(capture_states),
             "instruction": self.inst.instruction,
             "layout_hash": layout,
             "start_state_hash": initial,
-            "observation": self._observe(),
+            "observation": self._observe(observe),
             "prefix_steps": prefix_steps,
             "pair": deepcopy(self.pair),
             "injected": injected,
         }
 
-    def _execute(self, actions, final):
+    def _execute(self, actions, final, observe=True, capture_states=False):
         from .scenarios import evaluate_scenario_goal
 
         engine = self.engine
         if self.pair and "C" in self.pair:
             raise ValueError("Recovery comparison already finalized")
         batch = self.protocol.parse_response(json.dumps({"actions": actions}, separators=(",", ":")))
-        records, failed = [], []
+        records, failed, waypoints = [], [], []
         status = "ok"
         for action, step in zip(actions, batch.steps):
             measured = engine.arm_states()
@@ -181,6 +198,8 @@ class GenerateWorker:
                     "commanded_state": _state(engine._commanded_arms),
                 }
             )
+            if capture_states and advanced:
+                waypoints.append(self._waypoint(len(records), records[-1]["end_state_hash"]))
             if error:
                 break
         # A release can satisfy the goal before a planned retreat or hold.
@@ -225,19 +244,27 @@ class GenerateWorker:
                     "task_success": True,
                 }
             elif anchored and stage_met and status == "ok":
-                result["observation"] = self._observe()
+                result["observation"] = self._observe(observe)
                 continuation = execute_suffix(engine, self.inst, self.adapter, self.suffix)
                 self.pair["C"] = dict(continuation, mode="paired_recovery")
-                result["c_observation"] = self._observe()
+                result["c_observation"] = self._observe(observe)
+                if capture_states:
+                    waypoints.append(self._waypoint(len(records) + 1, continuation["end_state_hash"], "C"))
                 success = continuation["task_success"]
             result["pair"] = deepcopy(self.pair)
+        if capture_states:
+            result["waypoint_states"] = waypoints
         result["task_success"] = bool(success)
         return result
 
-    def rpc_execute(self, *, actions, final=False):
-        result = self._execute(actions, final)
+    def rpc_execute(self, *, actions, final=False, observe=True, capture_states=False):
+        self._check_flags(observe, capture_states)
+        require_bool("final", final)
+        if not self.active:
+            raise ValueError("Expected an active episode")
+        result = self._execute(actions, final, observe, capture_states)
         if "observation" not in result:
-            result["observation"] = self._observe()
+            result["observation"] = self._observe(observe)
         return result
 
 

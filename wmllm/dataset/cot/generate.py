@@ -32,6 +32,12 @@ from .sim_adapters import (
     get_sim_adapter,
     historical_jobs,
 )
+from .state_trajectory import (
+    STATES,
+    CollectionStates,
+    preview_render_states,
+    render_state_trajectories,
+)
 from .validation.generate import (
     HOLDOUT,
     LEGACY,
@@ -52,6 +58,7 @@ DEFAULTS = {
     "slots": 1,
     "initial_slots": 1,
     "allow_transport_reconnects": False,
+    "save_state_trajectories": False,
     "server_max_calls": 6,
     "max_steps_per_turn": 16,
     "max_turns": 4,
@@ -62,7 +69,7 @@ DEFAULTS = {
 }
 
 
-SCHEDULE_KEYS = ("concurrency_profile", "sim_gpus", "workers", "slots", "initial_slots")
+SCHEDULE_KEYS = ("concurrency_profile", "sim_gpus", "workers", "slots", "initial_slots", "server_max_calls")
 
 
 def _sim_gpus(value):
@@ -89,6 +96,7 @@ def add_schedule_arguments(parser):
     parser.add_argument("--workers", type=positive)
     parser.add_argument("--slots", type=positive)
     parser.add_argument("--initial-slots", type=positive)
+    parser.add_argument("--server-max-calls", type=positive)
 
 
 def schedule_arguments(args):
@@ -106,10 +114,12 @@ def _collection_options(fields, overrides):
     if profile == "batch":
         robotwin = options.get("env_id") == "robotwin"
         gpu_count = len(options["sim_gpus"]) if devices is not None else 1
-        workers = min(24, 6 * gpu_count) if robotwin else 28
+        workers = min(48, 9 * gpu_count) if robotwin else 64
         options["workers"] = overrides.get("workers", workers)
         options["slots"] = overrides.get("slots", 24)
         options["initial_slots"] = overrides.get("initial_slots", 8)
+        if "server_max_calls" not in overrides and "server_max_calls" not in fields:
+            options["server_max_calls"] = 512
     return options
 
 
@@ -177,7 +187,17 @@ def _preflight(options):
             names = list(groups)
             batches = (names[i::count] for i in range(count))
             hashes = {k: v for batch in pool.map(inspect, envs, batches) for k, v in batch.items()}
-    return profile.check_layouts(jobs, hashes, history=history, unique_seeds=bool(exclude))
+    # Apply the existing seed policy to distinct scenes. LIBERO indexes
+    # separate per-task state banks and historical Trossen recipes can repeat seeds.
+    keys = [(job["scenario"], job["seed"]) for job in jobs]
+    representatives = {}
+    for key, job in zip(keys, jobs):
+        representatives.setdefault(key, job)
+    layouts = profile.check_layouts(
+        list(representatives.values()), hashes, history=history, unique_seeds=bool(exclude)
+    )
+    checked = dict(zip(representatives, layouts, strict=True))
+    return [checked[key] for key in keys]
 
 
 def prepare(fields, *, preflight=True, **overrides):
@@ -255,10 +275,13 @@ def prepare(fields, *, preflight=True, **overrides):
             raise ValueError(f"Invalid {key}")
         if type(default) is bool and type(options[key]) is not bool:
             raise ValueError(f"Invalid {key}")
+    if not options.get("save_state_trajectories"):
+        options.pop("save_state_trajectories", None)
     if stage == "collect" and "initial_slots" not in overrides:
         batch = options.get("concurrency_profile") == "batch"
         if batch or "slots" in overrides:
-            options["initial_slots"] = min(options["initial_slots"], options["slots"])
+            ceiling = options["slots"] - 1 if batch and options["slots"] > 1 else options["slots"]
+            options["initial_slots"] = min(options["initial_slots"], ceiling)
         if batch and options.get("env_id") == "robotwin":
             options["initial_slots"] = min(options["initial_slots"], options["workers"])
     if options["initial_slots"] > options["slots"]:
@@ -412,12 +435,13 @@ def _invoke_once(req, *, row, checkpoint, tracker, replay, retryable=None):
     return result
 
 
-def _episode(env, options, job, layout, checkpoint, tracker):
+def _episode(env, options, job, layout, checkpoint, tracker, *, initial=None, record=None):
     start_time = time.monotonic()
     profile = adapter_for(options)
     max_turns = job.get("max_turns", options["max_turns"])
     scene = profile.scene(job)
-    initial = env._call("start", scene)
+    if initial is None:
+        initial = env._call("start", scene)
     if initial["layout_hash"] != layout:
         raise ValueError("Physical layout changed after preflight")
     observation = initial["observation"]
@@ -489,9 +513,10 @@ def _episode(env, options, job, layout, checkpoint, tracker):
         try:
             teacher = decide(request, invoke, row["attempts"], **settings)
             row["teacher_reply"] = teacher
-            row["execution"] = env._call(
-                "execute", {"actions": teacher["actions"], "final": turn == max_turns}
-            )
+            params = {"actions": teacher["actions"], "final": turn == max_turns}
+            if record:
+                params["capture_states"] = True
+            row["execution"] = env._call("execute", params)
             observation = row["execution"].pop("observation")
             row["stop_observation"] = observation
             if "c_observation" in row["execution"]:
@@ -505,6 +530,9 @@ def _episode(env, options, job, layout, checkpoint, tracker):
             row["error_detail"] = (
                 str(exc) if isinstance(exc, (BudgetExceededError, ValueError)) else "execution failed"
             )
+        else:
+            if record:
+                record(turn, row["execution"])
         row["wall_seconds"] = time.monotonic() - started
         rows.append(row)
         if "error" in row or row["execution"]["task_success"] or "C" in row["execution"].get("pair", {}):
@@ -593,7 +621,8 @@ def _invoker_pool(options, factory, stack):
         lambda: rotate(transport()),
         slots=options["slots"],
         initial_slots=options["initial_slots"],
-        gap=0,
+        gap=0.15 if first.backend == "codex_app_server" and options["slots"] > 8 else 0,
+        throttle_on_reconnect=not options["allow_transport_reconnects"],
     )
     return pool, partial(_read_quota, first)
 
@@ -758,6 +787,8 @@ def _collect(options, dest, factory):
         manifest = {"version": version, "settings": dict(settings, stage="collect"), "backend": pool.backend}
         _dump(dest / "manifest.json", manifest)
 
+        states = CollectionStates(options, dest, stack)
+
         def process(item):
             index, job = item
             if not hasattr(local, "env"):
@@ -766,7 +797,8 @@ def _collect(options, dest, factory):
                 local.env = stack.enter_context(closing(env))
             identity = request_identity(options, layouts[index], job["id"], version)
             checkpoint = PlanCheckpoint(pool, dest, Path(previous) if previous else None, identity, None)
-            return _episode(local.env, options, job, layouts[index], checkpoint, tracker)
+            episode = partial(_episode, local.env, options, job, layouts[index], checkpoint, tracker)
+            return states.run(index, local.env, episode)
 
         before = None if replay else sample()
         try:
@@ -778,6 +810,8 @@ def _collect(options, dest, factory):
                     tmp = dest / ".progress.json.tmp"
                     _dump(tmp, tracker.progress(completed, len(episodes), start))
                     tmp.replace(dest / "progress.json")
+            if states.parts is not None:
+                states.merge(dest)
         finally:
             if not replay:
                 manifest["quota_telemetry"] = _quota_telemetry(before, sample())
@@ -833,6 +867,9 @@ def _collect(options, dest, factory):
     if not replay:
         rows[-1]["batch"]["quota_telemetry"] = manifest["quota_telemetry"]
     write_jsonl(dest / "turns.jsonl", rows)
+    if states.parts is not None:
+        manifest["state_hashes"] = {name: file_sha256(dest / name) for name in ("turns.jsonl", STATES)}
+        _dump(dest / "manifest.json", manifest)
 
 
 def _legacy_controls(source):
@@ -886,7 +923,9 @@ def execute(options, dest, *, allow_models=False, factory=None, mirror_html=None
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("collect", "rethink", "replay", "report", "export"))
+    parser.add_argument("stage", choices=("collect", "rethink", "replay", "report", "export", "render_states"))
+    parser.add_argument("--save-state-trajectories", action="store_true")
+    parser.add_argument("--accepted-only", action="store_true")
     parser.add_argument("--recipe", type=Path, default=Path("configs/data/cot/recipes/generate_pilot.yaml"))
     parser.add_argument("--source", type=Path)
     parser.add_argument("--out", type=Path)
@@ -904,7 +943,20 @@ def main(argv=None):
     parser.add_argument("--allow-transport-reconnects", action="store_true")
     args = parser.parse_args(argv)
     schedule = schedule_arguments(args)
-    if args.stage != "collect" and schedule.keys() - {"slots", "initial_slots"}:
+    if args.save_state_trajectories and args.stage != "collect":
+        parser.error("--save-state-trajectories requires collect")
+    if args.accepted_only and args.stage != "render_states":
+        parser.error("--accepted-only requires render_states")
+    if args.stage == "render_states":
+        if not args.source or (not args.out and not args.preview) or schedule.keys() - {"workers", "sim_gpus"}:
+            parser.error("render_states requires --source and --out with optional simulator scheduling")
+        options = dict(source=args.source, accepted_only=args.accepted_only, **schedule)
+        result = preview_render_states(options) if args.preview else render_state_trajectories(options, args.out)
+        print(json.dumps(result))
+        return
+    if args.stage not in ("collect", "rethink") and schedule:
+        parser.error("Scheduling overrides are for collect and rethink only")
+    if args.stage != "collect" and schedule.keys() - {"slots", "initial_slots", "server_max_calls"}:
         parser.error("Simulator scheduling overrides are for collect only")
     budget = {k: v for k, v in vars(args).items() if k in ("max_calls", "max_total_tokens") and v is not None}
     if args.visual_history:
@@ -924,6 +976,8 @@ def main(argv=None):
         (step,) = recipe["steps"]
         if step["op"] != "generate" or step.get("stage", "collect") != "collect":
             parser.error("Expected a single generate collection step")
+        if args.save_state_trajectories:
+            step["save_state_trajectories"] = True
         if args.resume_from is not None:
             step["resume_from"] = args.resume_from
         options = prepare({k: v for k, v in step.items() if k not in ("op", "id")}, **schedule)

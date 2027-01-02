@@ -86,7 +86,7 @@ def test_all_cards_and_recipes(built):
         assert all(matrix[env][k] == v for k, v in counts.items())
 
 
-@pytest.mark.parametrize("index,workers", [(0, 28), (1, 28), (2, 28), (3, 18)])
+@pytest.mark.parametrize("index,workers", [(0, 64), (1, 64), (2, 64), (3, 27)])
 def test_batch_schedule_cli(built, monkeypatch, tmp_path, index, workers):
     root, manifest, _ = built
     shard = manifest["shards"][index]
@@ -100,10 +100,11 @@ def test_batch_schedule_cli(built, monkeypatch, tmp_path, index, workers):
     assert captured["env_id"] == shard["env_id"]
     assert captured["sim_gpus"] == ["0", "1", "7"]
     assert (captured["workers"], captured["slots"], captured["initial_slots"]) == (workers, 24, 8)
+    assert captured["server_max_calls"] == 512
     if shard["env_id"] == "robotwin":
         generate.main(args)
         assert captured["sim_gpus"] == ["7"]
-        assert (captured["workers"], captured["slots"], captured["initial_slots"]) == (6, 24, 6)
+        assert (captured["workers"], captured["slots"], captured["initial_slots"]) == (9, 24, 8)
     generate.main(args + ["--workers", "5", "--slots", "4", "--initial-slots", "3"])
     assert (captured["workers"], captured["slots"], captured["initial_slots"]) == (5, 4, 3)
     assert file_sha256(recipe) == shard["sha256"]
@@ -366,14 +367,14 @@ def test_production_batch_resume_and_business_settings(production, monkeypatch):
     settings = {k: v for k, v in step.items() if k not in ("id", "op")}
     (dest / "manifest.json").write_text(json.dumps({"settings": settings}))
     flags = ["--concurrency-profile", "batch", "--sim-gpus", "0,1,7",
-             "--workers", "18", "--slots", "24", "--initial-slots", "8"]
+             "--workers", "18", "--slots", "24", "--initial-slots", "8", "--server-max-calls", "96"]
 
     def launch(command, **kwargs):
         for flag, value in zip(flags[::2], flags[1::2], strict=True):
             assert command[command.index(flag) + 1] == value
         assert (Path(command[command.index("--resume-from") + 1]) / "responses").is_dir()
         write_summary(dest, shard["count"])
-        settings.update(workers=18, slots=24, initial_slots=8)
+        settings.update(workers=18, slots=24, initial_slots=8, server_max_calls=96)
         (dest / "manifest.json").write_text(json.dumps({"settings": settings}))
         return SimpleNamespace(poll=lambda: 0, returncode=0)
 
@@ -550,3 +551,17 @@ def test_backfill_uses_only_completed_runs(tmp_path, monkeypatch):
         "shard_01_trossen", "shard_02_libero", "shard_03_inspatio", "shard_04_robotwin",
     ]
     assert not list(tmp_path.iterdir())
+
+
+def test_archive_attempt_shared_mount(tmp_path, monkeypatch):
+    dest, target = tmp_path / "run", tmp_path / "archive"
+    (dest / "responses").mkdir(parents=True)
+    (dest / "responses/a").write_bytes(b"checkpoint")
+
+    def denied(*args):
+        raise PermissionError("shared mount")
+
+    monkeypatch.setattr(Path, "rename", denied)
+    runner._archive_attempt(dest, target)
+    assert not dest.exists()
+    assert (target / "responses/a").read_bytes() == b"checkpoint"

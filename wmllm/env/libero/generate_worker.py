@@ -3,6 +3,7 @@
 import os
 import random
 import sys
+from copy import deepcopy
 
 from wmllm.api.types import ArmState
 from wmllm.dataset.cot.core.codec import sha256_hex
@@ -48,7 +49,7 @@ class GenerateWorker(AutonomousWorker):
         self.instruction = self.task.language
         index = seed % len(self.states)
         random.seed(index)
-        self.env = libero.create_env(self.task, index)
+        self.env = libero.create_env(self.task, index, use_camera_obs=False)
         self.env.set_init_state(self.initial)
         for _ in range(libero.WARMUP):
             self.env.step(libero.NOOP)
@@ -61,6 +62,44 @@ class GenerateWorker(AutonomousWorker):
             + data.ctrl.tobytes()
             + data.qacc_warmstart.tobytes()
         )
+
+    def _capture(self):
+        env = self.env
+        robot, sim = env.robots[0], env.sim
+        return {
+            "sim": env.get_sim_state().copy(),
+            "inputs": {
+                k: getattr(sim.data, k).copy()
+                for k in ("ctrl", "qacc_warmstart", "act", "qfrc_applied", "xfrc_applied")
+                if hasattr(sim.data, k)
+            },
+            "poses": {k: getattr(sim.data, k).copy() for k in self._poses},
+            "site_rgba": sim.model.site_rgba.copy(),
+            "gripper": deepcopy(robot.gripper.current_action),
+            "controller": {
+                k: deepcopy(getattr(robot.controller, k)) for k in ("goal_pos", "goal_ori", "initial_joint")
+            },
+            "clock": (env.env.timestep, env.env.cur_time, env.env.done),
+        }
+
+    def _apply(self, state):
+        env = self.env
+        robot, sim = env.robots[0], env.sim
+        sim.set_state_from_flattened(state["sim"])
+        inputs = state["inputs"]
+        for name in ("ctrl", "act", "qfrc_applied", "xfrc_applied"):
+            if name in inputs:
+                getattr(sim.data, name)[:] = inputs[name]
+        sim.model.site_rgba[:] = state["site_rgba"]
+        sim.forward()
+        sim.data.qacc_warmstart[:] = inputs["qacc_warmstart"]
+        for name in self._poses:
+            getattr(sim.data, name)[:] = state["poses"][name]
+        robot.gripper.current_action = deepcopy(state["gripper"])
+        for name in ("goal_pos", "goal_ori", "initial_joint"):
+            setattr(robot.controller, name, deepcopy(state["controller"][name]))
+        robot.controller.new_update = True
+        env.env.timestep, env.env.cur_time, env.env.done = state["clock"]
 
     def _arms(self):
         robot = self.env.robots[0]
@@ -119,19 +158,25 @@ class GenerateWorker(AutonomousWorker):
         return round((env.sim.data.time - t0) / env.sim.model.opt.timestep)
 
     def close(self):
+        self._invalidate()
         if self.env is not None:
             self.env.close()
             self.env = None
 
 
-if __name__ == "__main__":
+def _worker_env():
     # Native loaders resolve LD_LIBRARY_PATH at process startup. Reuse evaluation's
     # private OSMesa, config and cache paths without touching the parent process.
+    env = os.environ.copy()
+    env.setdefault("PYTHONPATH", "")
+    env.setdefault("LP_NUM_THREADS", "2")
+    libero.worker_env("libero_90", env)
+    return env
+
+
+if __name__ == "__main__":
     if not sys.argv[1:]:
-        env = os.environ.copy()
-        env.setdefault("PYTHONPATH", "")
-        libero.worker_env("libero_90", env)
         os.execve(
-            sys.executable, [sys.executable, "-m", __spec__.name, "--configured"], env
+            sys.executable, [sys.executable, "-m", __spec__.name, "--configured"], _worker_env()
         )
     StdioJsonRpcServer(GenerateWorker).serve_forever()

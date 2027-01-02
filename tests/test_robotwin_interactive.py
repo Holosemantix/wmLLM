@@ -2,6 +2,7 @@
 
 import sys
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
@@ -47,6 +48,7 @@ def worker(tmp_path, monkeypatch):
         setattr(robot, side + "_plan_path", _plan)
         setattr(robot, side + "_plan_grippers", _grip)
         setattr(robot, "get_" + side + "_gripper_val", lambda: 1)
+        setattr(robot, "get_" + side + "_arm_jointState", lambda: [1, 1])
 
     calls = []
     env = SimpleNamespace(
@@ -54,6 +56,7 @@ def worker(tmp_path, monkeypatch):
         setup_demo=lambda **kwargs: setattr(env, "step_lim", 5),
         take_action_cnt=0,
         get_obs=lambda: raw,
+        get_arm_pose=lambda side: raw["endpose"][side + "_endpose"],
         check_success=lambda: True,
         scene=SimpleNamespace(step=lambda: calls.append("tick"), get_timestep=lambda: 0.004),
         take_dense_action=lambda controls, save_freq: calls.append(controls),
@@ -178,6 +181,7 @@ def test_v7_worker_remeasures_on_second_step_and_preloads(worker, interactive):
     env.check_success = lambda: False
     backend.reset(_task(interactive=interactive))
     raw = env.get_obs()
+    env.get_obs = Mock(return_value=raw)
     targets = []
 
     def measure_first_step():
@@ -206,6 +210,113 @@ def test_v7_worker_remeasures_on_second_step_and_preloads(worker, interactive):
     )
     result = backend.step(ActionChunk.from_batch(batch))
     assert result.executed_steps == 2 and result.execution_error is None
+    env.get_obs.assert_called_once_with()
     assert targets == pytest.approx([0.03, 0.03])
     drive = calls[-1]["left_gripper"]["result"][-1] if interactive else calls[-1]
     assert drive == 0
+
+
+@pytest.mark.parametrize("interactive", [False, True])
+def test_proprioception_matches_rendered_observation(worker, interactive):
+    backend, env, _ = worker
+    raw = env.get_obs()
+    raw["observation"] = {"head_camera": {"rgb": np.zeros((3, 4, 3), dtype=np.uint8)}}
+    raw["endpose"]["right_endpose"] = [0.1, -0.3, 0.8, 0.5, 0.5, -0.5, 0.5]
+    raw["endpose"]["right_gripper"] = 0.25
+    env.robot.get_right_gripper_val = lambda: 0.25
+    env.robot.get_right_arm_jointState = lambda: [1, 0.25]
+    full = backend.reset(_task(interactive=interactive))
+    env.get_obs = Mock(side_effect=AssertionError("unexpected render"))
+    measured = backend._extract_observation(include_frames=False)
+    assert measured is backend._last_obs
+    assert full.frames and measured.frames == ()
+    assert measured.arms == full.arms
+    assert measured.arms["right"].carriage_mm == pytest.approx(34 if interactive else 11)
+    assert measured.arms["right"].qpos == ((0.25,) if interactive else (1.0,))
+
+
+@pytest.mark.parametrize(
+    "case,error",
+    [("normal", None), ("reject", "PLANNING_FAILED"), ("stall", "NO_PROGRESS"), ("ur5", None), ("light", None)],
+)
+def test_generation_only_renders_final_observation(worker, case, error):
+    from wmllm.dataset.cot.sim_adapters import get_sim_adapter
+    from wmllm.env.robotwin.generate_worker import GenerateWorker
+    from wmllm.eval.benchmarks.track_b.replay import state_digest
+
+    backend, env, _ = worker
+    raw = env.get_obs()
+    sim = GenerateWorker()
+    sim.worker = backend
+    reverse = case == "ur5"
+    sim.adapter = get_sim_adapter(
+        "robotwin", embodiment="UR5" if reverse else "Aloha",
+        width_cm=12 if reverse else 9, gripper_width_scale=2,
+    )
+    sim.protocol = sim.adapter.protocol("actions", 24, False)
+    raw["observation"] = {name: {"rgb": np.zeros((4, 4, 3), dtype=np.uint8)} for name in sim.adapter.cameras}
+    env.get_obs = Mock(return_value=raw)
+    env.crazy_random_light = int(case == "light")
+    env.check_success = lambda: False
+    env.eval_success = False
+    lo, hi = env.robot.left_gripper_scale = (0.01, -0.06) if reverse else (-0.01, 0.045)
+    pose = env.get_arm_pose("left")
+    joints = [0.0, 0.25]
+    env.robot.left_entity = SimpleNamespace(
+        get_active_joints=lambda: ["finger", "joint"], get_qpos=lambda: joints
+    )
+    sim._hash = lambda: state_digest({"pose": pose, "joints": joints})
+
+    def plan(target):
+        if case == "reject" and env.take_action_cnt == 2:
+            return {"status": "Fail"}
+        path = _plan(target)
+        path["position"][:, 0] = target[0]
+        return path
+
+    def advance(controls, save_freq):
+        if case == "stall" and env.take_action_cnt == 2:
+            return
+        pose[0] = float(controls["left_arm"]["position"][-1, 0])
+        if grip := controls["left_gripper"]:
+            joints[0] = lo + (hi - lo) * float(grip["result"][-1])
+
+    env.robot.left_plan_path = plan
+    env.take_dense_action = advance
+    actions = [
+        {"left_arm": {"x": 1}, "left_gripper": {"width": -1}},
+        {"left_arm": {"x": 2}},
+        {"left_arm": {"x": -1}, "left_gripper": {"width": 1}},
+    ]
+
+    def execute(force_render):
+        pose[0] = 0.0
+        joints[0] = -0.034 if reverse else 0.034
+        env.take_action_cnt = 0
+        sim.obs = backend.reset(_task(interactive=True, takeover=True))
+        sim.active = True
+        env.get_obs.reset_mock()
+        step = backend.step
+        rendered = force_render or case == "light"
+
+        def checked_step(batch, *, include_frames):
+            result = step(batch, include_frames=force_render or include_frames)
+            assert result.observation is backend._last_obs
+            assert bool(result.observation.frames) == rendered
+            assert env.get_obs.call_count == (env.take_action_cnt if rendered else 0)
+            return result
+
+        with patch.object(backend, "step", checked_step):
+            result = sim.rpc_execute(actions=actions)
+        assert env.get_obs.call_count == (len(result["step_records"]) if rendered else 0) + 1
+        assert result["observation"]["frames"].keys() == sim.adapter.cameras.keys()
+        return result
+
+    actual = execute(False)
+    assert actual == execute(True)
+    records = actual["step_records"]
+    assert len(records) == (2 if error else 3)
+    assert records[-1]["error_code"] == error
+    assert records[0]["measured_outcome"] == actions[0]
+    assert records[0]["after_state"]["left_gripper"]["width"] == pytest.approx(5.8)
+    assert records[1]["before_state"] == records[0]["after_state"]
